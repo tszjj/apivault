@@ -12,3 +12,4 @@ internal/qa/
 tests/tmp/
 tests/.tmp/
 coverage.out
+cover-*\n*.out
