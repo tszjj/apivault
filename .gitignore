@@ -1,0 +1,14 @@
+.tools/
+bin/
+data/
+*.exe
+*.db
+*.db-shm
+*.db-wal
+*.bak
+web/node_modules/
+web/.vite/
+internal/qa/
+tests/tmp/
+tests/.tmp/
+coverage.out
