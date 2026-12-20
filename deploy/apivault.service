@@ -1,0 +1,63 @@
+# API Vault systemd 单元示例（Linux）
+#
+# 安装步骤见 docs/DEPLOY.md：
+#   sudo useradd --system --home-dir /var/lib/apivault --shell /usr/sbin/nologin apivault
+#   sudo install -d -o apivault -g apivault -m 0750 /var/lib/apivault /etc/apivault
+#   sudo install -m 0755 apivault /usr/local/bin/apivault
+#   sudo install -m 0640 -o root -g apivault deploy/apivault.service /etc/systemd/system/apivault.service
+#   # 编辑 /etc/apivault/apivault.env（权限 0600，属主 root）：
+#   #   APIVAULT_MASTER_KEY=<apivault keygen 输出>
+#   #   APIVAULT_DATA_DIR=/var/lib/apivault
+#   #   APIVAULT_LISTEN_ADDR=127.0.0.1:8080
+#   #   APIVAULT_COOKIE_SECURE=true          # 经 HTTPS 反代时
+#   #   APIVAULT_TRUST_PROXY=true            # 经反代时
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now apivault
+#   journalctl -u apivault -f
+
+[Unit]
+Description=API Vault - API asset management server
+Documentation=https://github.com/OWNER/REPO
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=apivault
+Group=apivault
+WorkingDirectory=/var/lib/apivault
+# 主密钥与运行配置放在 EnvironmentFile 中（建议 0600，属主 root，仅 root 可读）
+EnvironmentFile=/etc/apivault/apivault.env
+ExecStart=/usr/local/bin/apivault serve
+Restart=on-failure
+RestartSec=3
+# 优雅关闭：程序收到 SIGTERM 后最多等待 15s 进行中的请求
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# ---- 进程加固 ----
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/apivault
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# 新建文件（数据库、-wal/-shm、备份）默认仅属主可读写，满足 0600 要求
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

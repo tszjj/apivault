@@ -1,0 +1,32 @@
+# Caddy v2 反向代理示例：为 API Vault 终止 TLS 并转发到本机 127.0.0.1:8080
+#
+# 配合设置（/etc/apivault/apivault.env 或容器环境变量）：
+#   APIVAULT_COOKIE_SECURE=true     # 会话 Cookie 仅经 HTTPS 传输
+#   APIVAULT_TRUST_PROXY=true       # 信任 X-Forwarded-For，按真实客户端 IP 限速/审计
+#   APIVAULT_LISTEN_ADDR=127.0.0.1:8080
+#
+# 使用：把域名替换为实际域名，保存为 /etc/caddy/Caddyfile 后 `systemctl reload caddy`。
+# Caddy 自动申请/续期 Let's Encrypt 证书（需 80/443 可从公网访问）。
+# 若代理到 Docker 容器，把 upstream 改为容器地址（如 apivault:8080）并确认 compose 网络互通。
+
+apivault.example.com {
+	encode zstd gzip
+
+	# 请求体上限 1 MiB，与程序内 http.MaxBytesReader 上限一致
+	request_body {
+		max_size 1MB
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		# 保留原始 Host（程序 CSRF 校验要求 Origin host 与 Host 一致）
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+}

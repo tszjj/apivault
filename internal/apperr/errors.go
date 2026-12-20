@@ -15,7 +15,7 @@ func New(code, message string, status int) *Error {
 	return &Error{Code: code, Message: message, HTTPStatus: status}
 }
 
-func Validation(msg string) *Error  { return New("VALIDATION_ERROR", msg, 400) }
+func Validation(msg string) *Error   { return New("VALIDATION_ERROR", msg, 400) }
 func Unauthorized(msg string) *Error { return New("UNAUTHORIZED", msg, 401) }
 func Forbidden(msg string) *Error    { return New("FORBIDDEN", msg, 403) }
 func NotFound(msg string) *Error     { return New("NOT_FOUND", msg, 404) }

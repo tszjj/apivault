@@ -1,0 +1,28 @@
+# 版本库/工具链与本地产物（不进入镜像）
+.git
+.gitignore
+.tools
+bin
+data
+*.exe
+*.db
+*.db-shm
+*.db-wal
+*.bak
+coverage.out
+
+# 文档与开发辅助（运行时不需要）
+docs
+API管理工具*.md
+README*.md
+.github
+deploy
+tests
+scripts
+web/.vite
+
+# 前端依赖本地目录（镜像内由 node:24-alpine 重新安装）
+web/node_modules
+
+# internal/web/dist 由阶段 1 重新构建后 COPY --from=web 注入，排除占位产物
+internal/web/dist

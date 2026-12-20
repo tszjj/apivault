@@ -1,0 +1,52 @@
+# API Vault Docker Compose 示例
+#
+# 使用前：
+#   1. 生成主密钥并导出到当前 shell（只需生成一次，务必离线备份）：
+#        docker run --rm --entrypoint /apivault ghcr.io/OWNER/REPO:latest keygen
+#      或使用本机二进制： apivault keygen
+#      PowerShell:  $env:APIVAULT_MASTER_KEY = "<keygen 输出>"
+#      bash:        export APIVAULT_MASTER_KEY="<keygen 输出>"
+#   2. docker compose up -d
+#   3. 浏览器访问 http://127.0.0.1:8080 ；首次启动的 setup token 见 `docker compose logs apivault`
+#
+# 说明：
+#   - 端口默认只绑定回环地址 127.0.0.1，公网访问请前置 Caddy/Nginx 终止 TLS（见 deploy/Caddyfile、deploy/nginx.conf），
+#     并设置 APIVAULT_COOKIE_SECURE=true；如确需直接暴露到局域网，可把 ports 改为 "8080:8080"（不推荐明文暴露公网）。
+#   - 数据保存在命名卷 apivault-data（容器内 /data），apivault.db 为单文件 SQLite（WAL 模式），同一时刻只允许一个实例挂载。
+#   - 镜像中默认 APIVAULT_LISTEN_ADDR=0.0.0.0:8080、APIVAULT_DATA_DIR=/data，以非 root 用户（65532）运行。
+
+services:
+  apivault:
+    image: ghcr.io/OWNER/REPO:latest   # 发布时替换为实际 GHCR 镜像；本地构建可同时保留下面的 build
+    build:
+      context: .
+      args:
+        VERSION: ${APIVAULT_VERSION:-dev}
+        COMMIT: ${APIVAULT_COMMIT:-unknown}
+        DATE: ${APIVAULT_DATE:-unknown}
+    container_name: apivault
+    restart: unless-stopped
+    environment:
+      # 必填：base64 编码的 32 字节主密钥（由 apivault keygen 生成），仅从宿主环境变量注入，不写入本文件
+      APIVAULT_MASTER_KEY: ${APIVAULT_MASTER_KEY:?请先执行 apivault keygen 生成主密钥并设置 APIVAULT_MASTER_KEY 环境变量}
+      APIVAULT_LISTEN_ADDR: 0.0.0.0:8080
+      APIVAULT_DATA_DIR: /data
+      # 经 HTTPS 反代访问时设为 true，会话 Cookie 将带 Secure 属性
+      APIVAULT_COOKIE_SECURE: ${APIVAULT_COOKIE_SECURE:-false}
+      # 前置反代时应设为 true，使登录限速与审计按真实客户端 IP 记录
+      APIVAULT_TRUST_PROXY: ${APIVAULT_TRUST_PROXY:-false}
+      # 逗号分隔的 MCP Origin 白名单（浏览器型 MCP 客户端才需要）
+      APIVAULT_ALLOWED_MCP_ORIGINS: ${APIVAULT_ALLOWED_MCP_ORIGINS:-}
+      APIVAULT_RATE_LIMIT_RPM: ${APIVAULT_RATE_LIMIT_RPM:-60}
+      APIVAULT_RATE_LIMIT_BURST: ${APIVAULT_RATE_LIMIT_BURST:-20}
+      APIVAULT_EXPIRY_WARN_DAYS: ${APIVAULT_EXPIRY_WARN_DAYS:-14}
+      APIVAULT_LOG_LEVEL: ${APIVAULT_LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - apivault-data:/data
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  apivault-data:

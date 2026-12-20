@@ -1,0 +1,292 @@
+# API Vault CI / Release 工作流
+#
+# 触发：
+#   - push 到 main、任意 pull_request、手动 workflow_dispatch：运行 linux / windows 测试构建与 govulncheck
+#   - push tag（v*）：额外构建 windows/amd64、linux/amd64、linux/arm64 产物与 SHA-256 校验和，
+#     发布到 GitHub Release，并推送多架构镜像到 ghcr.io/<owner>/<repo>
+#
+# 说明：
+#   - Go 版本取自 go.mod（当前 1.27.5，即 1.27.x 系列）；Node 使用 24。
+#   - 本地无 Docker 环境，本工作流中的 Docker 相关步骤仅做静态审查，尚未在真实 CI 中实跑。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  # ---------------------------------------------------------------- Linux ---
+  linux-test:
+    name: Linux · vet / test -race / build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build frontend (web -> internal/web/dist)
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: Verify embedded dist
+        run: test -f internal/web/dist/index.html
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...
+
+      - name: go build
+        run: go build ./...
+
+  # -------------------------------------------------------------- Windows ---
+  windows-test:
+    name: Windows · vet / test / build (CGO_ENABLED=0)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build frontend (web -> internal/web/dist)
+        shell: bash
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: Verify embedded dist
+        shell: bash
+        run: test -f internal/web/dist/index.html
+
+      - name: go vet
+        run: go vet ./...
+
+      # Windows 本地无 gcc 时 -race 不可用，按契约不加 -race（-race 在 Linux 作业执行）
+      - name: go test
+        run: go test ./...
+
+      - name: Build binary (CGO_ENABLED=0, size < 30 MiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          COMMIT="${GITHUB_SHA:0:7}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X main.version=ci -X main.commit=${COMMIT} -X main.date=${DATE}" \
+            -o bin/apivault.exe ./cmd/apivault
+          size=$(wc -c < bin/apivault.exe)
+          echo "binary size: ${size} bytes"
+          if [ "${size}" -ge 31457280 ]; then
+            echo "ERROR: binary exceeds 30 MiB"; exit 1
+          fi
+
+  # ----------------------------------------------------------- 依赖漏洞扫描 ---
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run govulncheck
+        run: govulncheck ./...
+
+  # ------------------------------------------------------------ 发布：产物 ---
+  release-binaries:
+    name: Release build · ${{ matrix.goos }}/${{ matrix.goarch }}
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-test, windows-test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64, ext: '.exe' }
+          - { goos: linux,   goarch: amd64, ext: '' }
+          - { goos: linux,   goarch: arm64, ext: '' }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build frontend (web -> internal/web/dist)
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: Build ${{ matrix.goos }}/${{ matrix.goarch }} (CGO_ENABLED=0, size < 30 MiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 版本号去掉前缀 v（如 tag v0.1.0 -> 0.1.0），与 `apivault version` 输出一致
+          VERSION="${GITHUB_REF_NAME#v}"
+          COMMIT="${GITHUB_SHA:0:12}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          OUT="dist/apivault-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
+          mkdir -p dist
+          echo "building ${OUT} version=${VERSION} commit=${COMMIT} date=${DATE}"
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+              -o "${OUT}" ./cmd/apivault
+          size=$(wc -c < "${OUT}")
+          echo "binary size: ${size} bytes"
+          if [ "${size}" -ge 31457280 ]; then
+            echo "ERROR: binary exceeds 30 MiB"; exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apivault-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------- 发布：校验和与 Release ---
+  release-publish:
+    name: Release · checksums + GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+          sha256sum apivault-windows-amd64.exe apivault-linux-amd64 apivault-linux-arm64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/apivault-windows-amd64.exe
+            dist/apivault-linux-amd64
+            dist/apivault-linux-arm64
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+
+  # ------------------------------------------------------- 发布：多架构镜像 ---
+  docker-image:
+    name: Docker · ghcr.io multi-arch (linux/amd64, linux/arm64)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute build metadata
+        id: ver
+        run: |
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            COMMIT=${{ steps.ver.outputs.commit }}
+            DATE=${{ steps.ver.outputs.date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
