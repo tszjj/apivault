@@ -12,4 +12,6 @@ internal/qa/
 tests/tmp/
 tests/.tmp/
 coverage.out
-cover-*\n*.out
+cover-*
+*.out
+dist/

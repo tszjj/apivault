@@ -79,6 +79,15 @@ jobs:
       - name: go build
         run: go build ./...
 
+      # 发行包资产门禁：shell 语法 + LF 换行（.sh/.service 必须为 LF，否则云端执行失败）
+      - name: release assets · bash -n + LF check
+        run: |
+          bash -n release/install.sh
+          bash -n release/uninstall.sh
+          if grep -q $'\r' release/install.sh release/uninstall.sh deploy/apivault.service; then
+            echo "ERROR: .sh/.service 文件包含 CRLF 换行"; exit 1
+          fi
+
   # -------------------------------------------------------------- Windows ---
   windows-test:
     name: Windows · vet / test / build (CGO_ENABLED=0)
@@ -239,6 +248,12 @@ jobs:
           sha256sum apivault-windows-amd64.exe apivault-linux-amd64 apivault-linux-arm64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      # 组装发行包（-SkipBuild 复用上方下载的三平台产物）：
+      #   dist/apivault-<ver>-release.tar.gz —— 云服务器部署包（agent 解包后执行 install.sh）
+      #   dist/apivault-<ver>-release.zip    —— 全量目录 zip
+      - name: Package release bundle
+        run: pwsh ./scripts/package-release.ps1 -Version "${GITHUB_REF_NAME#v}" -SkipBuild
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -247,6 +262,8 @@ jobs:
             dist/apivault-linux-amd64
             dist/apivault-linux-arm64
             dist/SHA256SUMS.txt
+            dist/apivault-*-release.tar.gz
+            dist/apivault-*-release.zip
           generate_release_notes: true
 
   # ------------------------------------------------------- 发布：多架构镜像 ---

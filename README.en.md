@@ -76,6 +76,7 @@ Grab the file for your platform from GitHub Releases and verify it against `SHA2
 | Windows x64 | `apivault-windows-amd64.exe` |
 | Linux x64 | `apivault-linux-amd64` |
 | Linux arm64 | `apivault-linux-arm64` |
+| Server bundle (recommended) | `apivault-<version>-release.tar.gz` (with installer, see [Deployment](#deployment)) |
 
 ### Option B: build from source
 
@@ -279,6 +280,17 @@ For full field lists, status codes, and validation rules see [`docs/技术契约
 
 The binary only speaks HTTP. **Any public deployment must terminate TLS with Caddy or Nginx**, and set `APIVAULT_COOKIE_SECURE=true` and `APIVAULT_TRUST_PROXY=true`. Step-by-step instructions, upgrades, and backups are in **[docs/DEPLOY.md](docs/DEPLOY.md)** (Chinese).
 
+### One-command deploy bundle (for cloud agents / ops scripts)
+
+Releases also ship a self-contained bundle `apivault-<version>-release.tar.gz`: all three platform binaries, `SHA256SUMS.txt`, an idempotent `install.sh` (checksum verification → service account/dirs → master-key generation or preservation → hardened systemd unit → `/healthz` + `/readyz` probe → automatic rollback on failure), and a machine-readable `agent-deploy.json`. Unpack on a cloud server and run:
+
+```bash
+tar xzf apivault-0.1.0-release.tar.gz && cd apivault-0.1.0-release
+sudo bash install.sh --listen 127.0.0.1:8080 --cookie-secure --trust-proxy
+```
+
+Re-running is safe (upgrades take an online DB backup and keep the master key/config); uninstall with `sudo bash uninstall.sh`. The agent-facing spec is in `release/AGENT_DEPLOY.md`.
+
 ### systemd (Linux)
 
 ```bash
@@ -426,7 +438,7 @@ $env:CGO_ENABLED = "0"; go build -o bin/apivault.exe ./cmd/apivault
 go test ./tests/... -v
 ```
 
-CI (`.github/workflows/ci.yml`): the Linux job runs `go vet`, `go test -race`, the frontend build, and `go build`; the Windows job runs `go vet`, `go test` (without `-race`), and a `CGO_ENABLED=0` build; a `govulncheck` job scans dependencies. Pushing a `v*` tag builds all three platform binaries, generates `SHA256SUMS.txt`, publishes a GitHub Release, and pushes multi-arch images to GHCR.
+CI (`.github/workflows/ci.yml`): the Linux job runs `go vet`, `go test -race`, the frontend build, and `go build`; the Windows job runs `go vet`, `go test` (without `-race`), and a `CGO_ENABLED=0` build; a `govulncheck` job scans dependencies. Pushing a `v*` tag builds all three platform binaries, generates `SHA256SUMS.txt`, packages the self-contained deploy bundle (`apivault-*-release.tar.gz` / `.zip`), publishes a GitHub Release, and pushes multi-arch images to GHCR.
 
 ## Project layout
 

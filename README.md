@@ -75,6 +75,7 @@
 | Windows x64 | `apivault-windows-amd64.exe` |
 | Linux x64 | `apivault-linux-amd64` |
 | Linux arm64 | `apivault-linux-arm64` |
+| 服务器部署包（推荐） | `apivault-<版本>-release.tar.gz`（含安装器，见 [部署](#部署)） |
 
 校验示例（Linux）：`sha256sum -c SHA256SUMS.txt`；PowerShell：`Get-FileHash .\apivault-windows-amd64.exe -Algorithm SHA256` 后与 `SHA256SUMS.txt` 对照。
 
@@ -291,6 +292,17 @@ MCP 工具**只增与查**：没有删除、修改、Token 管理或审计查询
 
 程序内置仅 HTTP；**公网访问必须经 Caddy / Nginx 终止 TLS**，并设置 `APIVAULT_COOKIE_SECURE=true`、`APIVAULT_TRUST_PROXY=true`。详细步骤、升级与备份说明见 **[docs/DEPLOY.md](docs/DEPLOY.md)**。
 
+### 发行包一键部署（云端 agent / 运维脚本）
+
+Release 附带自包含部署包 `apivault-<版本>-release.tar.gz`：内含三平台二进制、`SHA256SUMS.txt`、幂等安装器 `install.sh`（校验和验证 → 服务账号/目录 → 主密钥生成或保留 → systemd 单元 → `/healthz`+`/readyz` 健康自检 → 失败自动回滚）、`agent-deploy.json` 机器可读部署清单。云端解包后一条命令完成部署：
+
+```bash
+tar xzf apivault-0.1.0-release.tar.gz && cd apivault-0.1.0-release
+sudo bash install.sh --listen 127.0.0.1:8080 --cookie-secure --trust-proxy
+```
+
+重复执行安全（升级自动在线备份、主密钥与配置原样保留）；卸载 `sudo bash uninstall.sh`。面向 agent 的完整规范见 `release/AGENT_DEPLOY.md`。
+
 ### systemd（Linux）
 
 ```bash
@@ -438,7 +450,7 @@ $env:CGO_ENABLED = "0"; go build -o bin/apivault.exe ./cmd/apivault
 go test ./tests/... -v
 ```
 
-CI（`.github/workflows/ci.yml`）：Linux 作业跑 `go vet`、`go test -race`、前端构建与 `go build`；Windows 作业跑 `go vet`、`go test`（无 `-race`）与 `CGO_ENABLED=0` 构建；`govulncheck` 作业做依赖漏洞扫描；推送 `v*` tag 时构建三平台产物、生成 `SHA256SUMS.txt` 发布 Release，并推送多架构镜像到 GHCR。
+CI（`.github/workflows/ci.yml`）：Linux 作业跑 `go vet`、`go test -race`、前端构建与 `go build`（并对发行包脚本做 `bash -n` 语法与 LF 门禁）；Windows 作业跑 `go vet`、`go test`（无 `-race`）与 `CGO_ENABLED=0` 构建；`govulncheck` 作业做依赖漏洞扫描；推送 `v*` tag 时构建三平台产物、生成 `SHA256SUMS.txt`、打包自包含部署包（`apivault-*-release.tar.gz` / `.zip`）发布 Release，并推送多架构镜像到 GHCR。
 
 ## 项目结构
 

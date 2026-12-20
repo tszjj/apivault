@@ -54,6 +54,36 @@
 
 > 未认证限速的两个配置项 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST`（`config.json` 键：`unauth_rate_limit_rpm` / `unauth_rate_limit_burst`）环境变量与 `config.json` 均可配置，默认 `0`，即沿用 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST`。
 
+### 2.1 发行包与 agent 自动部署
+
+GitHub Release 除裸二进制外还提供自包含部署包：
+
+| 产物 | 用途 |
+|---|---|
+| `apivault-<版本>-release.tar.gz` | 云服务器部署包（推荐）：三平台二进制 + `install.sh`/`uninstall.sh` + systemd 单元 + 反代配置 + `SHA256SUMS.txt` + `VERSION` + `agent-deploy.json`（机器可读部署清单）+ `AGENT_DEPLOY.md`（agent 操作规范） |
+| `apivault-<版本>-release.zip` | 同目录的 zip（Windows 友好） |
+
+本地打包：`powershell ./scripts/package-release.ps1 -Version v<版本>`（三平台交叉编译；CI 打 tag 时自动执行并随 Release 发布）。
+
+云端部署（agent 或人工等价执行，约 1 分钟）：
+
+```bash
+sha256sum apivault-<版本>-release.tar.gz          # 与 Release 页校验和对照
+tar xzf apivault-<版本>-release.tar.gz && cd apivault-<版本>-release
+sudo bash install.sh --listen 127.0.0.1:8080      # 经 HTTPS 反代时加 --cookie-secure --trust-proxy
+```
+
+`install.sh` 行为要点（非交互、幂等、失败自动回滚）：
+
+- 校验所选架构二进制的 SHA-256 后再安装；仅支持 systemd 发行版（x86_64 / aarch64）。
+- 首次安装：创建 `apivault` 系统账号与 0750 数据目录，`apivault keygen` 生成主密钥写入 `/etc/apivault/apivault.env`（0600），安装并启动 systemd 单元（进程加固），轮询 `/healthz` + `/readyz`（60 s 超时）后输出摘要。
+- 升级（重复执行）：数据目录、环境文件与主密钥原样保留；服务运行中先 `apivault backup` 在线备份到 `<数据目录>/backups/pre-upgrade-*.db`；旧二进制保留为 `/usr/local/bin/apivault.prev`。
+- 健康自检失败：自动恢复上一版二进制并重启，打印最近 30 行 `journalctl`，退出码 1；数据与配置零改动。
+- 可选参数：`--data-dir`、`--mcp-origin <url>`（可重复）、`--admin-password`（仅首次初始化）、`--no-start`。
+- 卸载：`sudo bash uninstall.sh`（保留数据与密钥；`--purge` 连数据一起删除，不可恢复）。
+
+面向部署 agent 的完整流程、前置检查清单与复核步骤见包内 `AGENT_DEPLOY.md` 与 `agent-deploy.json`。
+
 ## 3. Linux 部署（systemd）
 
 ### 3.1 安装
