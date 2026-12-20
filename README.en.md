@@ -328,7 +328,7 @@ sc.exe start apivault
 
 ```bash
 # 1. generate a master key
-docker run --rm --entrypoint /apivault ghcr.io/OWNER/REPO:latest keygen
+docker run --rm --entrypoint /apivault ghcr.io/tszjj/apivault:latest keygen
 # 2. inject the master key and start (compose binds 127.0.0.1:8080 only; data in volume apivault-data)
 export APIVAULT_MASTER_KEY="<keygen output>"
 docker compose up -d
@@ -488,7 +488,7 @@ Per §15 of the technical requirements, v1 behaves as follows:
 
 ## License
 
-Intended to be [MIT License](https://opensource.org/licenses/MIT) (final confirmation by the project maintainer).
+Released under the [MIT License](LICENSE).
 
 ## References
 

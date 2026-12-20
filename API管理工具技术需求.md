@@ -584,7 +584,7 @@ CREATE TABLE settings (
 ## 11. 构建、部署与发布技术需求
 
 - **构建**：`CGO_ENABLED=0`，通过 `GOOS/GOARCH` 交叉编译 `windows/amd64`、`linux/amd64`、`linux/arm64`；`-trimpath -ldflags "-s -w -X main.version=... -X main.commit=... -X main.date=..."`；构建前先构建前端并复制到 `internal/web/dist`；CI 断言二进制 < 30 MB；产物附 SHA-256 校验和；
-- **Docker**：多阶段构建（Node 构建前端 → Go 构建 → distroless 或 scratch 运行时）；非 root 用户运行；`VOLUME /data`；`EXPOSE 8080`；默认 `LISTEN_ADDR=0.0.0.0:8080`；镜像推送 `ghcr.io/<owner>/<repo>:<version>` 与 `:latest`，`linux/amd64` + `linux/arm64` 多架构；提供 `docker-compose.yml` 示例（环境变量注入主密钥、挂载卷、`restart: unless-stopped`）；
+- **Docker**：多阶段构建（Node 构建前端 → Go 构建 → distroless 或 scratch 运行时）；非 root 用户运行；`VOLUME /data`；`EXPOSE 8080`；默认 `LISTEN_ADDR=0.0.0.0:8080`；镜像推送 `ghcr.io/tszjj/apivault:<version>` 与 `:latest`，`linux/amd64` + `linux/arm64` 多架构；提供 `docker-compose.yml` 示例（环境变量注入主密钥、挂载卷、`restart: unless-stopped`）；
 - **systemd**：`deploy/apivault.service` 示例，含 `EnvironmentFile`、`User`、`Restart=on-failure`、`ProtectSystem=strict`、`ReadWritePaths=/var/lib/apivault`、`NoNewPrivileges=true`；
 - **Windows 服务**：P1，内置 `service` 子命令完成注册/启动/停止/卸载（依赖 `golang.org/x/sys/windows/svc` 或 `kardianos/service`），文档提供等价 `sc.exe` 手动方案；
 - **反代示例**：`deploy/Caddyfile`、`deploy/nginx.conf`（TLS、`client_max_body_size 1m`、转发 `X-Forwarded-For`/`X-Forwarded-Proto`），说明此时应设置 `APIVAULT_COOKIE_SECURE=true`；MCP 客户端配置示例（远程 URL + Bearer 头）；

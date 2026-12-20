@@ -2,7 +2,7 @@
 #
 # 使用前：
 #   1. 生成主密钥并导出到当前 shell（只需生成一次，务必离线备份）：
-#        docker run --rm --entrypoint /apivault ghcr.io/OWNER/REPO:latest keygen
+#        docker run --rm --entrypoint /apivault ghcr.io/tszjj/apivault:latest keygen
 #      或使用本机二进制： apivault keygen
 #      PowerShell:  $env:APIVAULT_MASTER_KEY = "<keygen 输出>"
 #      bash:        export APIVAULT_MASTER_KEY="<keygen 输出>"
@@ -17,7 +17,7 @@
 
 services:
   apivault:
-    image: ghcr.io/OWNER/REPO:latest   # 发布时替换为实际 GHCR 镜像；本地构建可同时保留下面的 build
+    image: ghcr.io/tszjj/apivault:latest   # 发布时替换为实际 GHCR 镜像；本地构建可同时保留下面的 build
     build:
       context: .
       args:

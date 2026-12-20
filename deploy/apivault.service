@@ -17,7 +17,7 @@
 
 [Unit]
 Description=API Vault - API asset management server
-Documentation=https://github.com/OWNER/REPO
+Documentation=https://github.com/tszjj/apivault
 After=network-online.target
 Wants=network-online.target
 

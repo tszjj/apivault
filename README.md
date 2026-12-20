@@ -340,7 +340,7 @@ sc.exe start apivault
 
 ```bash
 # 1. 生成主密钥
-docker run --rm --entrypoint /apivault ghcr.io/OWNER/REPO:latest keygen
+docker run --rm --entrypoint /apivault ghcr.io/tszjj/apivault:latest keygen
 # 2. 注入主密钥并启动（compose 内默认只绑定 127.0.0.1:8080，数据在命名卷 apivault-data）
 export APIVAULT_MASTER_KEY="<keygen 输出>"
 docker compose up -d
@@ -500,7 +500,7 @@ Dockerfile / docker-compose.yml / .dockerignore
 
 ## 许可证
 
-拟采用 [MIT License](https://opensource.org/licenses/MIT)（最终许可由项目维护者确认）。
+本项目以 [MIT License](LICENSE) 开源发布。
 
 ## 参考
 

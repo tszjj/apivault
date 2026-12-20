@@ -257,7 +257,7 @@ Invoke-RestMethod http://127.0.0.1:8080/readyz
 
 ```bash
 # 1) 生成主密钥（一次性；也可用本机二进制 apivault keygen）
-docker run --rm --entrypoint /apivault ghcr.io/OWNER/REPO:latest keygen
+docker run --rm --entrypoint /apivault ghcr.io/tszjj/apivault:latest keygen
 
 # 2) 注入主密钥并启动（compose 文件在仓库根目录，先把 image 改为实际镜像）
 export APIVAULT_MASTER_KEY="<keygen 输出>"
@@ -306,7 +306,7 @@ docker compose exec apivault /apivault backup --out /data/backup-$(date +%F).db
 # 或在不进入容器的情况下，用同镜像/同卷的一次性容器：
 docker run --rm --entrypoint /apivault -v apivault-data:/data \
   -e APIVAULT_MASTER_KEY="$APIVAULT_MASTER_KEY" -e APIVAULT_DATA_DIR=/data \
-  ghcr.io/OWNER/REPO:latest backup --out /data/backup-manual.db
+  ghcr.io/tszjj/apivault:latest backup --out /data/backup-manual.db
 ```
 
 `backup` 同样需要有效配置（包括 `APIVAULT_MASTER_KEY`）；备份文件留在卷内，再用 `docker cp` 或卷挂载取出。

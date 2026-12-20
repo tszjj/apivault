@@ -104,7 +104,7 @@ apivault-v<版本>-release/
 
 ## 5. 已知边界（agent 应向使用者转述）
 
-- 本安装器仅覆盖 Linux + systemd；Docker 部署请用镜像 `ghcr.io/<owner>/<repo>` 与
+- 本安装器仅覆盖 Linux + systemd；Docker 部署请用镜像 `ghcr.io/tszjj/apivault` 与
   仓库根目录 `docker-compose.yml`；Windows 服务化为 P1 规划，未实现。
 - `install.sh` 的 systemd 单元已做进程加固（ProtectSystem=strict 等），
   修改监听地址/数据目录后需同步修改单元内 `ReadWritePaths`。
