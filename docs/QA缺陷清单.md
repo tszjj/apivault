@@ -6,6 +6,8 @@
 > 测试方式：黑盒端到端——每个用例自行构建/启动真实二进制（随机空闲端口、独立临时数据目录、随机主密钥），通过 `/api/v1/*`、`/mcp`（官方 `github.com/modelcontextprotocol/go-sdk/mcp` 客户端）与直接文件/数据库检查验证
 > 最近一次全量执行：2026-12-20 19:27（`go test ./tests/ -v -count=1 -timeout 600s`，总耗时 24.8s）
 
+> **后续变更说明（2026-12-20 晚间，本清单为当时的测试快照）**：独立第二审计（`docs/安全审计报告-独立复核.md`）后实施了 F1–F8 修复（未认证 `/mcp` IP 预鉴权限速与鉴权失败审计按 IP 采样、会话滑动刷新 60 s 限频写、Origin 协议校验、429 带 `Retry-After`、审计脱敏精确键名集合、认证事件审计），并按需求 §15 业务确认新增第 6 个 MCP 工具 `add_credential`（授权闸门 `allow_cred_write`）；新增用例见 `tests/security_hardening_test.go`、`tests/inprocess_hardening_test.go`、`tests/inprocess_mcp_limit_test.go` 与 `tests/mcp_test.go:TestMcpAddCredential`。**本清单中"5 个工具"与 `mcp.auth ≥2 条`的表述为当时快照**，现分别变为 6 个工具与"按 IP 采样后同 IP 窗口内 1 条"。
+
 ---
 
 ## 1. 缺陷汇总

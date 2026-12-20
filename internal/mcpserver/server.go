@@ -1,4 +1,4 @@
-// Package mcpserver 实现无状态 Streamable HTTP MCP 端点：Origin 白名单、Bearer 鉴权、按 Token 限流与 5 个工具。
+// Package mcpserver 实现无状态 Streamable HTTP MCP 端点：Origin 白名单、Bearer 鉴权、按 Token 限流与 6 个工具。
 package mcpserver
 
 import (
@@ -26,8 +26,12 @@ type Config struct {
 	AllowedOrigins []string
 	RateLimitRPM   int // <=0 使用默认 60
 	RateLimitBurst int // <=0 使用默认 20
-	TrustProxy     bool
-	Version        string
+	// UnauthRateLimitRPM/UnauthRateLimitBurst 是"未认证请求"按客户端 IP 的预鉴权限速。
+	// <=0 时沿用 RateLimitRPM / RateLimitBurst。
+	UnauthRateLimitRPM   int
+	UnauthRateLimitBurst int
+	TrustProxy           bool
+	Version              string
 }
 
 // Server 聚合 MCP 服务实例、中间件与限流器。
@@ -37,17 +41,26 @@ type Server struct {
 	allowedOrigins map[string]struct{}
 	mcpServer      *mcp.Server
 	limiter        *rateLimiter
+	ipLimiter      *ipRateLimiter
+	auditSampler   *auditSampler
 	handler        http.Handler
 	reqSeq         atomic.Uint64
 }
 
-// New 构造 MCP 服务端并注册 5 个工具。
+// New 构造 MCP 服务端并注册 6 个工具。
 func New(svc *service.Service, cfg Config) *Server {
 	if cfg.RateLimitRPM <= 0 {
 		cfg.RateLimitRPM = 60
 	}
 	if cfg.RateLimitBurst <= 0 {
 		cfg.RateLimitBurst = 20
+	}
+	// 未认证请求限速：未显式配置时沿用按 Token 的限流参数。
+	if cfg.UnauthRateLimitRPM <= 0 {
+		cfg.UnauthRateLimitRPM = cfg.RateLimitRPM
+	}
+	if cfg.UnauthRateLimitBurst <= 0 {
+		cfg.UnauthRateLimitBurst = cfg.RateLimitBurst
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "dev"
@@ -58,6 +71,8 @@ func New(svc *service.Service, cfg Config) *Server {
 		cfg:            cfg,
 		allowedOrigins: make(map[string]struct{}, len(cfg.AllowedOrigins)),
 		limiter:        newRateLimiter(cfg.RateLimitRPM, cfg.RateLimitBurst),
+		ipLimiter:      newIPRateLimiter(cfg.UnauthRateLimitRPM, cfg.UnauthRateLimitBurst),
+		auditSampler:   newAuditSampler(auditSamplerWindow, auditSamplerMaxEntries),
 	}
 	for _, o := range cfg.AllowedOrigins {
 		if n := normalizeOrigin(o); n != "" {
@@ -82,11 +97,12 @@ func New(svc *service.Service, cfg Config) *Server {
 		},
 	)
 
-	// 中间件顺序（由外到内）：RequestID → Origin 白名单 → Bearer 鉴权 → 令牌桶限流 → 注入 Caller → SDK。
+	// 中间件顺序（由外到内）：RequestID → Origin 白名单 → 未认证请求 IP 限流 → Bearer 鉴权 → 令牌桶限流 → 注入 Caller → SDK。
 	var h http.Handler = sdkHandler
 	h = s.callerMiddleware(h)
 	h = s.rateLimitMiddleware(h)
 	h = s.authMiddleware(h)
+	h = s.unauthRateLimitMiddleware(h)
 	h = s.originMiddleware(h)
 	h = s.requestIDMiddleware(h)
 	s.handler = h
@@ -163,11 +179,28 @@ func (s *Server) originMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware：校验 Authorization: Bearer <token>；失败返回 401 并写 mcp.auth 审计。
+// unauthRateLimitMiddleware：按客户端 IP 对"未认证请求"预鉴权限速。
+// 位于 Origin 校验之后、Bearer 鉴权之前：攻击者即使持有有效 Token 之外的任意凭据，
+// 也无法以高速率消耗服务端 CPU 与审计写入能力。超限返回 429 + Retry-After: 1。
+// 该路径不写审计（限流本身不得放大审计表写入量）。
+func (s *Server) unauthRateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := clientIP(r, s.cfg.TrustProxy)
+		if !s.ipLimiter.allow(ip) {
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusTooManyRequests, "RATE_LIMITED", "请求过于频繁，请稍后重试")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authMiddleware：校验 Authorization: Bearer <token>；失败返回 401 并按 IP 采样写 mcp.auth 审计。
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := requestIDFrom(r.Context())
 		start := time.Now()
+		ip := clientIP(r, s.cfg.TrustProxy)
 
 		header := strings.TrimSpace(r.Header.Get("Authorization"))
 		parts := strings.Fields(header)
@@ -191,23 +224,34 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 
 		if tk == nil {
-			audit := &model.AuditLog{
-				TS:         time.Now().UTC().Format(time.RFC3339),
-				SourceType: "mcp",
-				SourceName: "",
-				Action:     "mcp.auth",
-				Summary:    reason,
-				Status:     "error",
-				DurationMS: time.Since(start).Milliseconds(),
-				RequestID:  reqID,
-			}
-			if err := s.svc.RecordAudit(r.Context(), audit); err != nil {
-				slog.Warn("写入 MCP 鉴权失败审计失败", "request_id", reqID, "error", err)
+			// 鉴权失败审计按 IP 采样：同一 IP 在 60s 窗口内只写 1 条，其余仅计数。
+			// 防止未认证洪泛放大审计表写入量（写连接只有 1 个）。
+			if allowed, skipped := s.auditSampler.allow(ip); allowed {
+				audit := &model.AuditLog{
+					TS:         time.Now().UTC().Format(time.RFC3339),
+					SourceType: "mcp",
+					SourceName: "",
+					Action:     "mcp.auth",
+					Summary:    reason,
+					Status:     "error",
+					DurationMS: time.Since(start).Milliseconds(),
+					RequestID:  reqID,
+				}
+				if err := s.svc.RecordAudit(r.Context(), audit); err != nil {
+					slog.Warn("写入 MCP 鉴权失败审计失败", "request_id", reqID, "error", err)
+				}
+			} else {
+				// 仅记录计数，不含任何 Token 内容。
+				slog.Debug("MCP 鉴权失败审计按 IP 采样跳过",
+					"request_id", reqID, "ip", ip, "skipped", skipped)
 			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "未授权：缺少或无效的 Bearer Token")
 			return
 		}
+
+		// 鉴权成功：归还预鉴权令牌，使已认证流量不占用未认证请求的额度。
+		s.ipLimiter.release(ip)
 
 		ctx := context.WithValue(r.Context(), ctxKeyToken, tk)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -240,12 +284,13 @@ func (s *Server) callerMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		caller := model.Caller{
-			SourceType:    "mcp",
-			Name:          tk.Name,
-			TokenID:       tk.ID,
-			AllowCredRead: tk.AllowCredRead,
-			RequestID:     requestIDFrom(r.Context()),
-			IP:            clientIP(r, s.cfg.TrustProxy),
+			SourceType:     "mcp",
+			Name:           tk.Name,
+			TokenID:        tk.ID,
+			AllowCredRead:  tk.AllowCredRead,
+			AllowCredWrite: tk.AllowCredWrite,
+			RequestID:      requestIDFrom(r.Context()),
+			IP:             clientIP(r, s.cfg.TrustProxy),
 		}
 		ctx := context.WithValue(r.Context(), ctxKeyCaller, caller)
 		next.ServeHTTP(w, r.WithContext(ctx))

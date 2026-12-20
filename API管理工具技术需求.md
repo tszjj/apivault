@@ -14,7 +14,7 @@
 | 能力 | 技术承载 |
 |---|---|
 | 轻量存储 | 单文件 SQLite（WAL），无外部数据库、无 CGO，支持 Windows / Linux 云服务器 |
-| Agent 登记与查询 | `/mcp` 端点，MCP Streamable HTTP（无状态）、Bearer Token 鉴权、5 个工具、调用审计 |
+| Agent 登记与查询 | `/mcp` 端点，MCP Streamable HTTP（无状态）、Bearer Token 鉴权、6 个工具（5 查询/登记 + `add_credential` 凭据登记）、调用审计 |
 | 超管管理 | 内嵌 SPA（5 个页面）+ `/api/v1/*` REST 接口，单账号密码登录、会话管理 |
 | 凭据保护 | AES-256-GCM 加密落库，默认脱敏，按 Token 开关控制明文读取 |
 | 交付形态 | 单二进制（Windows / Linux amd64+arm64）、Docker 镜像（GHCR）、systemd / Windows 服务化文档或命令 |
@@ -190,7 +190,7 @@ CREATE TABLE mcp_tokens (
   token_prefix     TEXT NOT NULL UNIQUE,       -- 明文前 8 字符，用于检索
   token_hash       BLOB NOT NULL,              -- SHA-256(完整 Token)
   allow_cred_read  INTEGER NOT NULL DEFAULT 0,
-  allow_cred_write INTEGER NOT NULL DEFAULT 0, -- v1 预留，见 §15
+  allow_cred_write INTEGER NOT NULL DEFAULT 0, -- Agent 登记凭据授权（add_credential），默认关闭
   created_at       TEXT NOT NULL,
   last_used_at     TEXT,
   revoked_at       TEXT
@@ -305,9 +305,10 @@ CREATE TABLE settings (
 
 - 首次启动未设置密码时，进程生成一次性 setup token 并打印到启动日志（仅一次），`POST /api/v1/auth/setup` 携带 `setup_token` 与新密码完成初始化；此后该接口返回 410；也支持 `APIVAULT_ADMIN_INITIAL_PASSWORD` 首次启动直接初始化（设置后 `setup_completed=true`）；
 - 登录：`POST /api/v1/auth/login`，成功后下发 `sid` Cookie：`HttpOnly; SameSite=Strict; Path=/`，HTTPS 反代场景由 `APIVAULT_COOKIE_SECURE=true` 开启 `Secure`；
-- 会话：绝对有效期 12 h，空闲 2 h 过期；每次请求更新 `last_seen_at`（限频写）；登出、改密、删除 Token 不强制销会话（改密时删除该管理员全部其他会话）；
-- CSRF：Cookie 会话的所有非 GET 请求必须带 `X-Requested-With: XMLHttpRequest` 且 `Origin`（如存在）与 `Host` 同源，否则 403；
-- 登录限速：同一 IP 15 分钟内失败 5 次后返回 429 并锁定至窗口结束；内存记录即可（重启清零可接受）。
+- 会话：绝对有效期 12 h，空闲 2 h 过期；`last_seen_at` 与空闲到期时间按**最小写间隔 60 s 限频刷新**（窗口内只读不写，避免每个请求占用唯一写连接；绝对期不延长、空闲 2 h 基准不变，滑动续期点最多滞后 60 s）；登出、改密、删除 Token 不强制销会话（改密时删除该管理员全部其他会话）；
+- CSRF：Cookie 会话的所有非 GET 请求必须带 `X-Requested-With: XMLHttpRequest`，且 `Origin`（如存在）必须与本次访问**同源**——主机一致**且协议一致**；有效协议取 TLS 直连的 `https`、`APIVAULT_TRUST_PROXY=true` 且请求带 `X-Forwarded-Proto` 时的该头值，否则为 `http`；不满足返回 403；反代终止 TLS 的部署必须启用 `APIVAULT_TRUST_PROXY` 并透传 `X-Forwarded-Proto`；
+- 登录限速：同一 IP 15 分钟内失败 5 次后返回 429 并锁定至窗口结束；内存记录即可（重启清零可接受）；429 响应携带 `Retry-After: 60`。
+- 认证事件审计：初始化（`auth.setup`）、登录成功/失败（`auth.login`）、登出（`auth.logout`）、改密（`auth.password_change`）均写审计，摘要只含 IP 与结果，**不含密码**；被限速（429）的登录请求不写审计，因此失败审计量受 15 分钟 5 次限速约束而有界。
 
 ### 6.2 通用约定
 
@@ -375,10 +376,12 @@ CREATE TABLE settings (
 - 所有 MCP 请求必须携带 `Authorization: Bearer <token>`；缺失、格式错误、不存在或已吊销返回 HTTP 401，附 `WWW-Authenticate: Bearer`；Token 停用后立即失效；
 - Origin 校验：请求带 `Origin` 头时必须在 `APIVAULT_ALLOWED_MCP_ORIGINS` 白名单内，否则 403（防 DNS rebinding）；未配置白名单时拒绝任何带 `Origin` 的请求，不带 `Origin` 的非浏览器客户端放行；
 - 限流：按 Token 令牌桶，默认 60 次/分钟、突发 20，可配置；超限返回 HTTP 429 + `Retry-After`；
+- **未认证请求预鉴权限速**：鉴权之前先按客户端 IP 做令牌桶限速（默认沿用按 Token 的参数，`APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `_BURST` 可单独配置，0 表示沿用）；超限返回 HTTP 429 + `Retry-After: 1`，**该路径不写审计**；鉴权成功的请求归还该 IP 的额度，正常客户端不受影响；
+- **鉴权失败审计按 IP 采样**：`mcp.auth` 在同一 IP 的 60 秒窗口内只写 1 条，其余仅计数（防止未认证洪泛放大审计表写入量与单写连接争用）；
 - 请求体上限 1 MiB；工具入参大小限制在服务层校验；
 - 每次 `tools/call` 写一条审计（成功/失败都写），字段见 §7.5。
 
-### 7.3 工具定义（v1 共 5 个，只增与查）
+### 7.3 工具定义（v1 共 6 个，只增与查）
 
 所有工具返回：`content[0].text`（简短中文摘要）+ `structuredContent`（稳定 JSON 结构）；业务失败置 `isError: true` 并在文本中给出可操作原因（不泄露内部细节）。工具描述需包含字段说明与调用示例。
 
@@ -468,17 +471,40 @@ CREATE TABLE settings (
 
 - 返回 `{"tags":[{"tag":"...","service_count":3}]}`，按数量降序、同数量按字母序。
 
+**6) `add_credential`**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "service": {"type": "string", "maxLength": 100, "description": "所属服务名（或数字 id）"},
+    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "凭据名称"},
+    "type": {"type": "string", "enum": ["key", "bearer", "basic"], "description": "凭据类型"},
+    "secret": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "凭据明文，服务端加密落库"},
+    "notes": {"type": "string", "maxLength": 4000},
+    "expires_at": {"type": ["string", "null"], "description": "到期时间（RFC3339），可空"}
+  },
+  "required": ["service", "name", "type", "secret"],
+  "additionalProperties": false
+}
+```
+
+- **授权前置**：调用方 Token 的 `allow_cred_write` 必须为 1（默认 0），否则返回 `isError: true`，文案"该 Token 未获授权登记凭据（allow_cred_write 未开启）"；
+- 服务不存在返回 `isError: true`（不自动建服务）；`type` 非法、`secret` 为空或超长、`expires_at` 非未来时间同样返回 `isError: true`；
+- 凭据明文立即加密落库（AES-256-GCM），**响应只回显脱敏值**（`masked`），不回显明文；写入审计 `mcp.add_credential`，摘要中 `secret` 为 `***`；
+- 返回 `{"summary":"...","credential":{"id","type","name","masked","expires_at","expiring","notes"}}`。
+
 未注册的工具名按 JSON-RPC `-32601` 处理。
 
 ### 7.4 无删改约束
 
-- 工具集中不包含任何删除、修改、Token 管理、审计查询工具；
+- 工具集中不包含任何删除、修改、Token 管理、审计查询工具；`add_credential` 只做**新增**登记，Agent 无法删除或修改任何资产；
 - 不暴露任何 Resource/Prompt（v1 仅 Tools）；SDK 默认方法未实现时按规范返回 Method Not Found。
 
 ### 7.5 审计与脱敏
 
 - 每条 `tools/call` 记录：`ts`、`source_type='mcp'`、`source_name=<Token 名称>`、`action='mcp.<tool>'`、对象类型/ID、参数摘要、`status`、`duration_ms`、`request_id`；
-- 参数摘要：JSON 序列化后截断至 500 字符；键名匹配 `token|secret|password|credential|key` 的值替换为 `***`；**任何情况下不记录凭据明文**（包括 `get_api` 返回的明文）；
+- 参数摘要：JSON 序列化后截断至 500 字符；**敏感键名按精确集合匹配**（`secret`、`secrets`、`password`、`passwd`、`pwd`、`token`、`access_token`、`refresh_token`、`api_key`、`apikey`、`key`、`private_key`、`secret_key`、`credential`、`credentials`、`authorization`、`cookie`、`session`、`sid`、`master_key`、`old_password`、`new_password`）替换为 `***`；其余键名（含 `keyword`）保留原值；**任何情况下不记录凭据明文**（包括 `get_api` 返回的明文）；
 - `last_used_at` 在每次成功鉴权后更新（按 Token 节流写，最小间隔 10 s）。
 
 ---
@@ -514,6 +540,8 @@ CREATE TABLE settings (
 | `APIVAULT_ALLOWED_MCP_ORIGINS` | 空 | 逗号分隔的 Origin 白名单 |
 | `APIVAULT_RATE_LIMIT_RPM` | `60` | MCP 每 Token 每分钟请求数 |
 | `APIVAULT_RATE_LIMIT_BURST` | `20` | 突发容量 |
+| `APIVAULT_UNAUTH_RATE_LIMIT_RPM` | `0`（沿用 `APIVAULT_RATE_LIMIT_RPM`） | 未认证 MCP 请求按客户端 IP 的预鉴权限速（次/分钟），0–1000000 |
+| `APIVAULT_UNAUTH_RATE_LIMIT_BURST` | `0`（沿用 `APIVAULT_RATE_LIMIT_BURST`） | 上述限速的突发容量，0–100000 |
 | `APIVAULT_EXPIRY_WARN_DAYS` | `14` | 到期提醒初始阈值 |
 | `APIVAULT_ADMIN_INITIAL_PASSWORD` | 空 | 仅首次启动初始化用，设置后应移除 |
 | `APIVAULT_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` 作为客户端 IP（用于限速） |
@@ -547,6 +575,7 @@ CREATE TABLE settings (
 | 重放/滥用 | MCP 与登录限流；请求体大小限制；请求超时（读 10 s / 写 30 s） |
 | DNS rebinding | MCP Origin 白名单校验；默认监听 127.0.0.1，公网需显式配置并配合 HTTPS 反代 |
 | 审计篡改 | 无任何删除/修改审计的接口；业务写与审计同事务 |
+| 未认证洪泛放大 | 未认证 `/mcp` 按 IP 预鉴权限速（429 + `Retry-After`，该路径不写审计）；鉴权失败审计按 IP 60 秒采样；登录失败审计受 15 分钟 5 次限速约束 |
 | 依赖与供应链 | 锁定 `go.sum`；CI 执行 `go vet` 与依赖漏洞扫描（`govulncheck`） |
 | 传输安全 | 程序内仅提供 HTTP；部署文档明确要求公网经 Caddy/Nginx 终止 TLS，提供示例配置与安全清单 |
 
@@ -569,7 +598,7 @@ CREATE TABLE settings (
 
 - 单元测试覆盖：加密（加解密往返、AAD 篡改失败、随机 nonce）、Token/密码哈希与校验、service 校验与幂等、脱敏规则；
 - 存储测试使用临时目录真实 SQLite（含 WAL），验证迁移从空库到最新、外键级联、唯一约束、并发读写（`-race`）；
-- 接口测试用 `httptest`：管理端鉴权/CSRF/限流/校验/错误码/分页/导入事务回滚；MCP 用官方 SDK 客户端测试 initialize/discover、5 个工具、幂等重复调用、未授权 401、限流 429、Origin 拒绝、明文开关与审计断言；
+- 接口测试用 `httptest`：管理端鉴权/CSRF/限流/校验/错误码/分页/导入事务回滚；MCP 用官方 SDK 客户端测试 initialize/discover、6 个工具、幂等重复调用、`add_credential` 授权闸门、未授权 401、限流 429、Origin 拒绝、明文开关与审计断言；
 - 关键包（crypto、service、httpapi、mcpserver）行覆盖率 ≥ 70%；
 - CI：GitHub Actions，`linux` 与 `windows` 跑 `go vet ./...`、`go test -race ./...`；tag 时构建三平台产物与多架构镜像。
 
@@ -578,6 +607,9 @@ CREATE TABLE settings (
 - 日志、审计、JSON 导出、错误响应中全文检索测试凭据明文，必须为 0 命中；
 - 修改密文/nonce 任一字节后解密失败且不泄露细节；
 - 吊销 Token 后下一次调用立即 401；关闭 `allow_cred_read` 后 `get_api` 不再返回明文；
+- 未认证 `/mcp` 洪泛：连续无效 Token 请求必须出现 429 + `Retry-After`，且新增 `mcp.auth` 审计行数有上界（按 IP 采样）；
+- 认证事件审计：登录/登出/改密后审计出现 `auth.login`/`auth.logout`/`auth.password_change`，且摘要不含密码；
+- `add_credential` 授权：`allow_cred_write=0` 时调用被拒且不产生数据，置 1 后可登记凭据且响应与审计均不含明文；
 - 基准数据集（1,000 服务 / 10,000 端点）跑搜索与 MCP 调用耗时，校验 §1.2 指标；
 - 双平台部署验证：Windows 与 Linux 各起一次，导入/导出一致；
 - MCP 真实客户端验收：至少 2 个支持远程 MCP 的客户端（如 Claude Desktop/Code、Cursor）完成"登记服务 → 登记端点 → 搜索 → 取详情"闭环；验证旧版客户端可回退协商；
@@ -607,13 +639,9 @@ CREATE TABLE settings (
 
 ## 15. 待确认事项（开发启动前需拍板）
 
-1. **凭据登记入口**：业务需求 §3.3 提到"是否允许 Agent 登记凭据"的 Token 开关，但 v1 的 5 个工具中不含凭据登记工具。当前技术方案：v1 仅页面登记凭据，`allow_cred_write` 字段预留不生效；**待确认**是否在 v2 增加 `add_credential` 工具，或从 v1 移除该开关设定；
+1. **凭据登记入口（已确认并已实现）**：业务确认"允许 Agent 登记凭据，v1 中就需要增加 `add_credential` 工具"——v1 交付第 6 个 MCP 工具 `add_credential`（见 §7.3 第 6 项），由 Token 的 `allow_cred_write` 授权（默认 0 关闭，开启后方可调用）；Agent 侧**只增不改不删**（见 §7.4）；
 
-业务确认：允许 Agent 登记凭据，v1中就需要增加 `add_credential` 工具
-
-2. **凭据是否纳入 v1**：本文按"纳入且默认对 Agent 只读脱敏"编写；若确定 v1 不含凭据，则砍掉 `credentials` 表、§5 加密与相关接口/页面，工作量显著下降；
-
-业务确认：对 Agent 无需脱敏读取，维持不可删除，不可修改口径
+2. **凭据是否纳入 v1（已确认）**：业务确认"对 Agent 无需脱敏读取，维持不可删除、不可修改口径"——v1 纳入凭据；`allow_cred_read=1` 时 `get_api` 直接返回明文（对 Agent 不做脱敏），关闭时仅返回脱敏值；MCP 工具集不提供任何删除/修改能力；
 
 3. **导入语义**：当前定义为资产数据全量覆盖（不含管理员/Token/审计）；如需"合并导入（按名称幂等）"需另加规格与用例；
 4. **Windows 服务化实现方式**：内置子命令（引入第三方依赖）还是仅文档方案；

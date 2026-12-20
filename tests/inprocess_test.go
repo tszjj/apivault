@@ -279,7 +279,7 @@ func TestInProcessSetupAndErrorPaths(t *testing.T) {
 	_ = svc
 }
 
-// TestInProcessMcpCoverage 走通 MCP 传输层中间件与 5 个工具的成功/失败分支（进程内装配）。
+// TestInProcessMcpCoverage 走通 MCP 传输层中间件与 6 个工具的成功/失败分支（进程内装配）。
 func TestInProcessMcpCoverage(t *testing.T) {
 	srv := newInProcessServer(t)
 	admin := newClient(t, srv.BaseURL, true)
@@ -314,8 +314,8 @@ func TestInProcessMcpCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list 失败: %v", err)
 	}
-	if len(tools.Tools) != 5 {
-		t.Fatalf("工具数量应为 5，实际 %d", len(tools.Tools))
+	if len(tools.Tools) != 6 {
+		t.Fatalf("工具数量应为 6，实际 %d", len(tools.Tools))
 	}
 
 	// add_service（新建 + 幂等）
@@ -382,13 +382,59 @@ func TestInProcessMcpCoverage(t *testing.T) {
 		t.Fatalf("未知工具应返回 JSON-RPC 错误")
 	}
 
+	// add_credential：未开启 allow_cred_write 时被拒；开启后可登记凭据且不回显明文
+	credSecret := "qa-secret-" + randomHex(8)
+	deniedRes := callTool(t, cs, "add_credential", map[string]any{
+		"service": addOut.Service.Name, "name": "agent-key", "type": "key", "secret": credSecret,
+	})
+	if !deniedRes.IsError {
+		t.Fatalf("allow_cred_write 未开启时 add_credential 应返回 isError=true")
+	}
+	if !strings.Contains(toolResultText(deniedRes), "allow_cred_write") {
+		t.Fatalf("add_credential 拒绝文案应说明 allow_cred_write，实际 %q", toolResultText(deniedRes))
+	}
+	admin.patch("/api/v1/tokens/"+idPath(tok.ID), map[string]any{"allow_cred_write": true}).expect(t, 200)
+	credRes := callTool(t, cs, "add_credential", map[string]any{
+		"service": addOut.Service.Name, "name": "agent-key", "type": "key", "secret": credSecret, "notes": "inproc",
+	})
+	credOut := decodeStructured[mcpAddCredentialOut](t, credRes)
+	if credOut.Credential.ID <= 0 || credOut.Credential.Name != "agent-key" || credOut.Credential.Type != "key" {
+		t.Fatalf("add_credential 返回凭据字段不符: %+v", credOut.Credential)
+	}
+	if credOut.Credential.Masked != maskSecret(credSecret) {
+		t.Fatalf("add_credential masked 应为 %q，实际 %q", maskSecret(credSecret), credOut.Credential.Masked)
+	}
+	if credOut.Credential.Value != "" {
+		t.Fatalf("add_credential 响应不应包含凭据明文: %+v", credOut.Credential)
+	}
+	assertNoSecrets(t, "add_credential 结果", toolResultText(credRes)+structuredJSON(t, credRes), credSecret)
+	// 非法 type / 空 secret / 服务不存在 → isError=true
+	for _, args := range []map[string]any{
+		{"service": addOut.Service.Name, "name": "x", "type": "invalid", "secret": "s"},
+		{"service": addOut.Service.Name, "name": "x", "type": "key", "secret": ""},
+		{"service": "no-such-service-" + randSuffix(), "name": "x", "type": "key", "secret": "s"},
+	} {
+		if res := callTool(t, cs, "add_credential", args); !res.IsError {
+			t.Fatalf("add_credential 非法入参 %v 应返回 isError=true", args)
+		}
+	}
+
 	// 打开明文开关后 get_api 返回明文
 	secret := "qa-secret-" + randomHex(8)
 	cred := admin.createCredential(addOut.Service.ID, map[string]any{"type": "key", "name": "k", "secret": secret})
 	admin.patch("/api/v1/tokens/"+idPath(tok.ID), map[string]any{"allow_cred_read": true}).expect(t, 200)
 	gPlain := decodeStructured[mcpGetAPIOut](t, callTool(t, cs, "get_api", map[string]any{"id": addOut.Service.ID}))
-	if !gPlain.PlaintextExposed || len(gPlain.Service.Credentials) != 1 || gPlain.Service.Credentials[0].Value != secret {
+	if !gPlain.PlaintextExposed || len(gPlain.Service.Credentials) != 2 {
 		t.Fatalf("开启开关后应返回明文（cred=%+v）", cred)
+	}
+	foundPlain := false
+	for _, c := range gPlain.Service.Credentials {
+		if c.ID == cred.ID && c.Value == secret {
+			foundPlain = true
+		}
+	}
+	if !foundPlain {
+		t.Fatalf("开启开关后凭据明文未返回: %+v", gPlain.Service.Credentials)
 	}
 
 	// 吊销后立即 401

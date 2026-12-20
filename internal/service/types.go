@@ -67,3 +67,14 @@ type McpAddEndpointInput struct {
 	ParamsDesc string `json:"params_desc"`
 	Notes      string `json:"notes"`
 }
+
+// McpAddCredentialInput 是 MCP add_credential 工具入参。
+// Secret 为明文，仅在服务层内加密落库，绝不回显。
+type McpAddCredentialInput struct {
+	Service   string  `json:"service"` // 必填：服务名或数字 id
+	Name      string  `json:"name"`    // 必填：凭据名称
+	Type      string  `json:"type"`    // 必填：key|bearer|basic
+	Secret    string  `json:"secret"`  // 必填：明文，服务端加密落库
+	Notes     string  `json:"notes"`
+	ExpiresAt *string `json:"expires_at"` // 可空
+}

@@ -52,6 +52,10 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 				"error", ae.Error(),
 			)
 		}
+		// 429 统一携带 Retry-After，告知客户端重试间隔（秒）。
+		if ae.Code == "RATE_LIMITED" {
+			w.Header().Set("Retry-After", "60")
+		}
 		writeJSON(w, status, errorEnvelope{Error: errorBody{Code: ae.Code, Message: ae.Message}})
 		return
 	}

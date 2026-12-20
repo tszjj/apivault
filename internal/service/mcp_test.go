@@ -186,15 +186,16 @@ func TestMcpToolsIdempotencyAuditAndPlaintextSwitch(t *testing.T) {
 			t.Fatalf("get_api 审计 object_type 异常: %+v", l)
 		}
 	}
-	// 键名含 key 的参数摘要替换为 ***
-	redacted := false
+	// 精确键名脱敏：keyword 保留原值，敏感键名替换为 ***
+	kept := false
 	for _, l := range e.auditRows() {
-		if l.Action == "mcp.search_apis" && l.Status == "ok" && strings.Contains(l.Summary, `"keyword":"***"`) {
-			redacted = true
+		if l.Action == "mcp.search_apis" && l.Status == "ok" && strings.Contains(l.Summary, `"keyword":"`) &&
+			!strings.Contains(l.Summary, `"keyword":"***"`) {
+			kept = true
 		}
 	}
-	if !redacted {
-		t.Fatal("mcp.search_apis 摘要中 keyword 应按规则替换为 ***")
+	if !kept {
+		t.Fatal("mcp.search_apis 摘要中 keyword 应保留原值（精确键名匹配，不再误脱敏）")
 	}
 
 	// 真实 Token 明文可校验

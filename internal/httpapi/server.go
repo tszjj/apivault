@@ -272,7 +272,18 @@ func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			if origin := r.Header.Get("Origin"); origin != "" {
 				u, err := url.Parse(origin)
-				if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+				if err != nil || u.Host == "" {
+					s.writeError(w, r, apperr.New("FORBIDDEN", "请求来源 Origin 格式无效", http.StatusForbidden))
+					return
+				}
+				// 同源校验：协议与主机都必须一致。
+				// 有效协议：TLS 直连为 https；反代终止 TLS 时取 X-Forwarded-Proto（需 APIVAULT_TRUST_PROXY=true）；
+				// 其余情况为 http。主机必须与 Host 头一致。
+				if !strings.EqualFold(u.Scheme, effectiveScheme(r, s.cfg.TrustProxy)) {
+					s.writeError(w, r, apperr.New("FORBIDDEN", "请求来源 Origin 协议与实际访问协议不一致", http.StatusForbidden))
+					return
+				}
+				if !strings.EqualFold(u.Host, r.Host) {
 					s.writeError(w, r, apperr.New("FORBIDDEN", "请求来源 Origin 与 Host 不一致", http.StatusForbidden))
 					return
 				}
@@ -345,4 +356,31 @@ func clientIP(r *http.Request, trustProxy bool) string {
 		return host
 	}
 	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// effectiveScheme 计算本次请求的"有效协议"，用于 Origin 同源校验。
+//
+// 取值顺序：
+//  1. r.TLS != nil（TLS 直连）→ https
+//  2. 信任代理（APIVAULT_TRUST_PROXY=true）且存在 X-Forwarded-Proto → 取其首个值（https/http）
+//  3. 其余 → http
+//
+// 部署前置条件：若由反向代理终止 TLS（Caddy/Nginx），必须设置 APIVAULT_TRUST_PROXY=true
+// 并由代理透传 X-Forwarded-Proto，否则浏览器发起的 https 页面请求会被判定为协议不一致而 403。
+func effectiveScheme(r *http.Request, trustProxy bool) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if trustProxy {
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			first := strings.TrimSpace(strings.Split(proto, ",")[0])
+			switch strings.ToLower(first) {
+			case "https":
+				return "https"
+			case "http":
+				return "http"
+			}
+		}
+	}
+	return "http"
 }

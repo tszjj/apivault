@@ -10,6 +10,7 @@ import (
 
 	"apivault/internal/apperr"
 	"apivault/internal/audit"
+	"apivault/internal/crypto"
 	"apivault/internal/model"
 	"apivault/internal/store"
 )
@@ -18,6 +19,9 @@ const (
 	defaultMcpSearchLimit = 20
 	maxMcpSearchLimit     = 100
 )
+
+// CredWriteForbiddenMsg 是 allow_cred_write 未开启时的统一提示文案。
+const CredWriteForbiddenMsg = "该 Token 未获授权登记凭据（allow_cred_write 未开启）"
 
 // McpSearch 搜索服务资产（不返回凭据信息）；无 keyword/tag 时返回最近更新的 limit 条。
 // limit 传 0 或负数用默认 20，超 100 返回 Validation。每次调用写审计 mcp.search_apis。
@@ -283,9 +287,36 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+// resolveServiceRef 按“服务名（lower(trim) 匹配 name_key）或纯数字 id”解析服务引用；
+// 找不到返回 (nil, nil)，调用方决定如何报错。
+func (s *Service) resolveServiceRef(ctx context.Context, q store.DBTX, ref string) (*store.ServiceRow, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, nil
+	}
+	var row *store.ServiceRow
+	var err error
+	if isAllDigits(ref) {
+		if sid, perr := strconv.ParseInt(ref, 10, 64); perr == nil && sid > 0 {
+			row, err = s.st.GetServiceByID(ctx, q, sid)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if row == nil {
+		row, err = s.st.GetServiceByNameKey(ctx, q, nameKey(ref))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return row, nil
+}
+
 // McpAddEndpoint 幂等新增端点：service 可传服务名或数字字符串 id；幂等键 (service_id, upper(method), trim(url))。
 // 返回端点、所属服务名、是否新建；每次调用写审计 mcp.add_endpoint。
 func (s *Service) McpAddEndpoint(ctx context.Context, c model.Caller, in McpAddEndpointInput) (*model.Endpoint, string, bool, error) {
+
 	start := time.Now()
 	summary := audit.Summarize(map[string]any{
 		"service":     in.Service,
@@ -322,21 +353,9 @@ func (s *Service) McpAddEndpoint(ctx context.Context, c model.Caller, in McpAddE
 	serviceName := ""
 	created := false
 	err = s.st.InTx(ctx, func(tx *sql.Tx) error {
-		var srow *store.ServiceRow
-		var err error
-		if isAllDigits(svcRef) {
-			if sid, perr := strconv.ParseInt(svcRef, 10, 64); perr == nil && sid > 0 {
-				srow, err = s.st.GetServiceByID(ctx, tx, sid)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		if srow == nil {
-			srow, err = s.st.GetServiceByNameKey(ctx, tx, nameKey(svcRef))
-			if err != nil {
-				return err
-			}
+		srow, err := s.resolveServiceRef(ctx, tx, svcRef)
+		if err != nil {
+			return err
 		}
 		if srow == nil {
 			return apperr.NotFound("未找到服务")
@@ -401,6 +420,118 @@ func (s *Service) McpAddEndpoint(ctx context.Context, c model.Caller, in McpAddE
 		return nil, serviceName, false, ae
 	}
 	return ep, serviceName, created, nil
+}
+
+// McpAddCredential 新增凭据（只增不改不删）：
+//   - 授权闸门：调用方 Token 必须开启 allow_cred_write，否则返回 Forbidden；
+//   - 服务必须已存在（按服务名或数字 id 解析），不自动创建服务；
+//   - 凭据明文立即加密落库（AES-256-GCM），返回值只含脱敏值，绝不回显明文；
+//   - 每次调用写审计 mcp.add_credential（摘要中 secret 恒为 ***）；
+//   - 名称重复语义与 CreateCredential 一致：库内无 (service_id, name) 唯一约束，允许同名多条凭据。
+func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAddCredentialInput) (*model.Credential, error) {
+	start := time.Now()
+	summary := audit.Summarize(map[string]any{
+		"service":    in.Service,
+		"name":       in.Name,
+		"type":       in.Type,
+		"secret":     in.Secret,
+		"notes":      in.Notes,
+		"expires_at": in.ExpiresAt,
+	})
+	if !c.AllowCredWrite {
+		err := apperr.Forbidden(CredWriteForbiddenMsg)
+		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, err)
+		return nil, err
+	}
+	norm, err := validateCredentialInput(CredentialInput{
+		Type:      in.Type,
+		Name:      in.Name,
+		Secret:    in.Secret,
+		ExpiresAt: in.ExpiresAt,
+		Notes:     in.Notes,
+	}, true)
+	if err != nil {
+		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, err)
+		return nil, err
+	}
+	now := s.nowSec()
+	if !expiresAfter(norm.ExpiresAt, now) {
+		err := apperr.Validation("到期时间必须晚于当前时间")
+		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, err)
+		return nil, err
+	}
+	svcRef := strings.TrimSpace(in.Service)
+	if svcRef == "" {
+		err := apperr.Validation("service 不能为空")
+		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, err)
+		return nil, err
+	}
+	if utf8.RuneCountInString(svcRef) > maxNameRunes {
+		err := apperr.Validation("service 长度不能超过 100 个字符")
+		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, err)
+		return nil, err
+	}
+	const keyVersion = 1
+	nowStr := formatTS(now)
+	var created *model.Credential
+	err = s.st.InTx(ctx, func(tx *sql.Tx) error {
+		srow, err := s.resolveServiceRef(ctx, tx, svcRef)
+		if err != nil {
+			return err
+		}
+		if srow == nil {
+			return apperr.NotFound("未找到服务")
+		}
+		ciphertext, nonce, err := s.cipher.Encrypt(srow.ID, 0, keyVersion, norm.Secret)
+		if err != nil {
+			return err
+		}
+		row := &store.CredentialRow{
+			ServiceID:  srow.ID,
+			Type:       norm.Type,
+			Name:       norm.Name,
+			Ciphertext: ciphertext,
+			Nonce:      nonce,
+			KeyVersion: keyVersion,
+			ExpiresAt:  norm.ExpiresAt,
+			Notes:      norm.Notes,
+			CreatedAt:  nowStr,
+			UpdatedAt:  nowStr,
+		}
+		id, err := s.st.InsertCredential(ctx, tx, row)
+		if err != nil {
+			if store.IsForeignKeyViolation(err) {
+				return apperr.NotFound("未找到服务")
+			}
+			return err
+		}
+		if err := s.insertMcpAudit(ctx, tx, c, "mcp.add_credential", "credential", idStr(id), summary, start); err != nil {
+			return err
+		}
+		warnDays, err := s.expiryWarnDaysQ(ctx, tx)
+		if err != nil {
+			return err
+		}
+		created = &model.Credential{
+			ID:        id,
+			ServiceID: srow.ID,
+			Type:      norm.Type,
+			Name:      norm.Name,
+			ExpiresAt: norm.ExpiresAt,
+			Expiring:  isExpiring(norm.ExpiresAt, s.expiryThreshold(warnDays)),
+			Notes:     norm.Notes,
+			Masked:    crypto.MaskSecret(norm.Secret),
+			CreatedAt: nowStr,
+			UpdatedAt: nowStr,
+		}
+		return nil
+	})
+	if err != nil {
+		ae := toAppErr(err)
+		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, ae)
+		return nil, ae
+	}
+	return created, nil
 }
 
 // McpListTags 返回标签及服务数量（数量降序、同数量按字母序）；每次调用写审计 mcp.list_tags。

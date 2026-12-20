@@ -29,7 +29,8 @@ $env:BENCH_ITER = "$Iter"
 if ($DataDir -ne '') {
     $env:BENCH_DATA_DIR = $DataDir
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-} else {
+} elseif (Test-Path Env:BENCH_DATA_DIR) {
+    # 仅在变量存在时清除，避免在受限环境中对不存在的路径执行删除而失败
     Remove-Item Env:BENCH_DATA_DIR -ErrorAction SilentlyContinue
 }
 

@@ -44,6 +44,10 @@ type (
 		Summary string           `json:"summary"`
 		Tags    []model.TagCount `json:"tags"`
 	}
+	mcpAddCredentialOut struct {
+		Summary    string           `json:"summary"`
+		Credential model.Credential `json:"credential"`
+	}
 )
 
 // mcpRawPOST 直接向 /mcp 发送原始 HTTP 请求（用于 401/403/429/405 等传输层断言）。
@@ -187,7 +191,7 @@ func newMcpTestServer(t *testing.T) (*testServer, *apiClient) {
 	return srv, c
 }
 
-// TestMcpToolLoop 验证 initialize / tools/list（恰好 5 个工具）/ 5 工具业务闭环 / 幂等 / 非法入参 / 审计。
+// TestMcpToolLoop 验证 initialize / tools/list（恰好 6 个工具）/ 6 工具业务闭环 / 幂等 / 非法入参 / 审计。
 func TestMcpToolLoop(t *testing.T) {
 	srv, admin := newMcpTestServer(t)
 	suffix := randSuffix()
@@ -196,14 +200,14 @@ func TestMcpToolLoop(t *testing.T) {
 	// Connect 内部完成 initialize 协商（默认使用 SDK 支持的最新无状态协议）。
 	cs := connectMCP(t, srv, plaintext, nil)
 
-	// ---- tools/list：恰好 5 个工具 ----
+	// ---- tools/list：恰好 6 个工具 ----
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	toolsRes, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
 	cancel()
 	if err != nil {
 		t.Fatalf("tools/list 失败: %v", err)
 	}
-	wantNames := []string{"search_apis", "get_api", "add_service", "add_endpoint", "list_tags"}
+	wantNames := []string{"search_apis", "get_api", "add_service", "add_endpoint", "list_tags", "add_credential"}
 	gotNames := map[string]bool{}
 	names := make([]string, 0, len(toolsRes.Tools))
 	for _, tl := range toolsRes.Tools {
@@ -657,6 +661,148 @@ func TestMcpPlaintextToggle(t *testing.T) {
 	assertNoSecrets(t, "服务日志", srv.LogText(), secret, plaintext)
 }
 
+// TestMcpAddCredential 验证第 6 个 MCP 工具 add_credential：
+// allow_cred_write 授权闸门（关闭→拒绝且不产生数据，开启→可登记）、
+// 响应与审计均不含凭据明文、服务详情脱敏正确、allow_cred_read 明文读开关联动、非法入参不落库。
+func TestMcpAddCredential(t *testing.T) {
+	srv, admin := newMcpTestServer(t)
+	suffix := randSuffix()
+	svcName := "凭据登记-QA-" + suffix
+	svc := createTestService(t, admin, svcName, nil)
+	secret := "qa-secret-addcred-" + randomHex(12)
+	tok, plaintext, _ := admin.createToken("qa-addcred-agent-" + suffix)
+
+	cs := connectMCP(t, srv, plaintext, nil)
+
+	// 1) allow_cred_write=0（默认）：调用被拒（isError=true），且不产生任何凭据
+	res := callTool(t, cs, "add_credential", map[string]any{
+		"service": svcName,
+		"name":    "Agent API Key",
+		"type":    "key",
+		"secret":  secret,
+	})
+	if !res.IsError {
+		t.Fatalf("allow_cred_write 未开启时 add_credential 应返回 isError=true: %s", structuredJSON(t, res))
+	}
+	if text := toolResultText(res); !strings.Contains(text, "allow_cred_write") {
+		t.Fatalf("add_credential 拒绝文案应说明 allow_cred_write 未开启，实际 %q", text)
+	}
+	detail := getServiceDetail(t, admin, svc.ID)
+	if len(detail.Credentials) != 0 || detail.CredentialCount != 0 {
+		t.Fatalf("未授权调用不应产生凭据: %+v", detail.Credentials)
+	}
+
+	// 2) PATCH 打开 allow_cred_write=true：调用成功，返回脱敏值且响应不含明文
+	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_write": true}).expect(t, 200)
+	res = callTool(t, cs, "add_credential", map[string]any{
+		"service": svcName,
+		"name":    "Agent API Key",
+		"type":    "key",
+		"secret":  secret,
+		"notes":   "由 Agent 登记",
+	})
+	if res.IsError {
+		t.Fatalf("开启 allow_cred_write 后 add_credential 应成功: %s", toolResultText(res))
+	}
+	out := decodeStructured[mcpAddCredentialOut](t, res)
+	if out.Credential.ID <= 0 || out.Credential.Name != "Agent API Key" || out.Credential.Type != "key" {
+		t.Fatalf("add_credential 返回凭据字段不符: %+v", out.Credential)
+	}
+	if out.Credential.Masked != maskSecret(secret) {
+		t.Fatalf("add_credential masked 应为 %q，实际 %q", maskSecret(secret), out.Credential.Masked)
+	}
+	if out.Credential.Value != "" {
+		t.Fatalf("add_credential 响应不应包含凭据明文 value: %+v", out.Credential)
+	}
+	if out.Summary == "" {
+		t.Fatalf("add_credential 应返回非空 summary")
+	}
+	rawResp := toolResultText(res) + structuredJSON(t, res)
+	assertNoSecrets(t, "add_credential 响应", rawResp, secret)
+	credID := out.Credential.ID
+
+	// 3) 服务详情：masked 正确、value 为空（管理端不返回明文）
+	detail = getServiceDetail(t, admin, svc.ID)
+	if len(detail.Credentials) != 1 || detail.CredentialCount != 1 {
+		t.Fatalf("服务详情应含 1 条凭据: %+v", detail.Credentials)
+	}
+	got := detail.Credentials[0]
+	if got.ID != credID || got.Name != "Agent API Key" || got.Type != "key" || got.Notes != "由 Agent 登记" {
+		t.Fatalf("服务详情中的凭据字段不符: %+v", got)
+	}
+	if got.Masked != maskSecret(secret) {
+		t.Fatalf("服务详情 masked 应为 %q，实际 %q", maskSecret(secret), got.Masked)
+	}
+	if got.Value != "" {
+		t.Fatalf("服务详情不应返回凭据明文 value: %+v", got)
+	}
+
+	// 4) 审计：存在 mcp.add_credential 记录，且审计全文不含明文 secret
+	logs := fetchAllAudit(t, admin, "source_type=mcp&action=mcp.add_credential&page_size=100")
+	if len(logs) == 0 {
+		t.Fatalf("缺少 mcp.add_credential 审计")
+	}
+	sawOK := false
+	for _, l := range logs {
+		if l.SourceName != tok.Name {
+			t.Fatalf("mcp.add_credential 审计 source_name 应为 Token 名 %q，实际 %q", tok.Name, l.SourceName)
+		}
+		if l.RequestID == "" {
+			t.Fatalf("mcp.add_credential 审计缺少 request_id: %+v", l)
+		}
+		if l.Status == "ok" {
+			sawOK = true
+			if !strings.Contains(l.Summary, `"secret":"***"`) {
+				t.Fatalf("mcp.add_credential 审计摘要中 secret 应脱敏为 ***，实际 %q", l.Summary)
+			}
+		}
+	}
+	if !sawOK {
+		t.Fatalf("缺少 mcp.add_credential 成功审计: %+v", logs)
+	}
+	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secret)
+	assertNoSecrets(t, "服务日志", srv.LogText(), secret, plaintext)
+
+	// 5) allow_cred_read=1 时 get_api 返回该凭据明文；关闭后不再返回明文
+	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": true}).expect(t, 200)
+	getOut := decodeStructured[mcpGetAPIOut](t, callTool(t, cs, "get_api", map[string]any{"name": svcName}))
+	if !getOut.PlaintextExposed || len(getOut.Service.Credentials) != 1 {
+		t.Fatalf("allow_cred_read=true 时 get_api 应返回 1 条凭据明文: %+v", getOut)
+	}
+	if getOut.Service.Credentials[0].Value != secret {
+		t.Fatalf("allow_cred_read=true 时凭据 value 应为明文")
+	}
+	if getOut.Service.Credentials[0].Masked != maskSecret(secret) {
+		t.Fatalf("明文读取时 masked 仍应保持脱敏值")
+	}
+	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": false}).expect(t, 200)
+	getOut = decodeStructured[mcpGetAPIOut](t, callTool(t, cs, "get_api", map[string]any{"name": svcName}))
+	if getOut.PlaintextExposed || getOut.Service.Credentials[0].Value != "" {
+		t.Fatalf("关闭 allow_cred_read 后 get_api 不应再返回明文: %+v", getOut)
+	}
+
+	// 6) 非法入参：非法 type / 空 secret / 不存在的服务 → 均 isError=true 且不产生数据
+	badCalls := []map[string]any{
+		{"service": svcName, "name": "非法类型", "type": "invalid-type", "secret": "x"},
+		{"service": svcName, "name": "空明文", "type": "key", "secret": ""},
+		{"service": "不存在的服务-" + suffix, "name": "x", "type": "key", "secret": "x"},
+	}
+	for _, args := range badCalls {
+		badRes := callTool(t, cs, "add_credential", args)
+		if !badRes.IsError {
+			t.Fatalf("add_credential(%v) 应返回 isError=true，实际成功: %s", args, structuredJSON(t, badRes))
+		}
+		if strings.TrimSpace(toolResultText(badRes)) == "" {
+			t.Fatalf("add_credential(%v) 的 isError 结果应包含可读原因", args)
+		}
+	}
+	detail = getServiceDetail(t, admin, svc.ID)
+	if len(detail.Credentials) != 1 {
+		t.Fatalf("非法入参不应产生新凭据，实际 %d 条", len(detail.Credentials))
+	}
+	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secret)
+}
+
 // TestMcpAuthAndOrigin 验证 MCP 401（缺失/格式错误/无效/吊销）、Origin 拒绝、GET 405 与 mcp.auth 审计。
 func TestMcpAuthAndOrigin(t *testing.T) {
 	srv, admin := newAdminTestServer(t)
@@ -708,9 +854,10 @@ func TestMcpAuthAndOrigin(t *testing.T) {
 	}
 
 	// 认证失败写入 mcp.auth 审计：source_type=mcp、status=error、source_name 为空、不含 Token 内容
+	// 注意：鉴权失败审计按客户端 IP 采样（60s 窗口内同 IP 只写 1 条），故此处断言存在即可。
 	logs := fetchAllAudit(t, admin, "action=mcp.auth&page_size=100")
-	if len(logs) < 2 {
-		t.Fatalf("认证失败应写入 mcp.auth 审计（至少无效 Token 的多次失败），实际 %d 条", len(logs))
+	if len(logs) < 1 {
+		t.Fatalf("认证失败应写入 mcp.auth 审计，实际 %d 条", len(logs))
 	}
 	for _, l := range logs {
 		if l.Status != "error" {

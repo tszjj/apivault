@@ -128,7 +128,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("导入后设置异常: %+v err=%v", settings, err)
 	}
 	// 导入实例的管理员与 Token 不受影响
-	if _, _, err := e2.svc.Login(ctx, "AdminPass123!", "ip"); err != nil {
+	if _, _, err := e2.svc.Login(ctx, "AdminPass123!", adminCallerIP("ip")); err != nil {
 		t.Fatalf("导入不应影响管理员: %v", err)
 	}
 	if tokens, _ := e2.svc.ListTokens(ctx, admin); len(tokens) != 0 {

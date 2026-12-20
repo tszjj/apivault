@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -134,7 +135,35 @@ type listTagsOutput struct {
 	Tags    []model.TagCount `json:"tags"`
 }
 
-// registerTools 注册 v1 的 5 个只增与查工具。
+const addCredentialSchema = `{
+  "type": "object",
+  "properties": {
+    "service": {"type": "string", "minLength": 1, "maxLength": 100, "description": "所属服务名（也可传数字字符串形式的服务 ID），服务必须已存在"},
+    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "凭据名称"},
+    "type": {"type": "string", "enum": ["key", "bearer", "basic"], "description": "凭据类型：key（API Key）/bearer（Bearer Token）/basic（用户名密码）"},
+    "secret": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "凭据明文，服务端加密落库；响应只回显脱敏值 masked"},
+    "notes": {"type": "string", "maxLength": 4000, "description": "备注说明"},
+    "expires_at": {"type": ["string", "null"], "description": "到期时间（RFC3339），可空"}
+  },
+  "required": ["service", "name", "type", "secret"],
+  "additionalProperties": false
+}`
+
+type addCredentialInput struct {
+	Service   string  `json:"service"`
+	Name      string  `json:"name"`
+	Type      string  `json:"type"`
+	Secret    string  `json:"secret"`
+	Notes     string  `json:"notes,omitempty"`
+	ExpiresAt *string `json:"expires_at,omitempty"`
+}
+
+type addCredentialOutput struct {
+	Summary    string            `json:"summary"`
+	Credential *model.Credential `json:"credential"`
+}
+
+// registerTools 注册 v1 的 6 个只增与查工具。
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpServer, &mcp.Tool{
 		Name: "search_apis",
@@ -175,6 +204,15 @@ func (s *Server) registerTools() {
 		Description: "列出全部标签及每个标签关联的服务数量（只读），按服务数量降序、同数量按标签字母序。无参数。示例：{}。",
 		InputSchema: json.RawMessage(listTagsSchema),
 	}, s.handleListTags)
+
+	mcp.AddTool(s.mcpServer, &mcp.Tool{
+		Name: "add_credential",
+		Description: "为已存在的 API 服务登记一条凭据（只增）。需要调用方 Token 已开启 allow_cred_write（默认关闭，未开启时返回错误）。" +
+			"service 可填服务名或数字字符串形式的服务 ID，不会自动创建服务；type 只能是 key/bearer/basic；" +
+			"secret 为凭据明文，服务端加密落库，响应只回显脱敏值 masked，不回显明文；expires_at 可空（RFC3339，须晚于当前时间）。" +
+			`示例：{"service":"支付网关","name":"生产 API Key","type":"key","secret":"sk-..."}。`,
+		InputSchema: json.RawMessage(addCredentialSchema),
+	}, s.handleAddCredential)
 
 	// 契约要求未注册工具按 JSON-RPC -32601（Method Not Found）处理；
 	// SDK v1.9.1 对未知工具默认返回 -32602（Invalid Params），这里在接收中间件中做一次映射。
@@ -448,5 +486,71 @@ func (s *Server) handleListTags(ctx context.Context, _ *mcp.CallToolRequest, _ l
 		Summary: fmt.Sprintf("共 %d 个标签", len(tags)),
 		Tags:    tags,
 	}
+	return textResult(out.Summary), out, nil
+}
+
+// handleAddCredential 登记凭据：授权闸门在 service 层（c.AllowCredWrite），此处做防御性入参校验。
+// 业务错误（含 Forbidden / NotFound）统一映射为 isError:true 的工具结果，文案可读且不含明文。
+func (s *Server) handleAddCredential(ctx context.Context, _ *mcp.CallToolRequest, in addCredentialInput) (*mcp.CallToolResult, addCredentialOutput, error) {
+	var zero addCredentialOutput
+	caller, ok := callerFromContext(ctx)
+	if !ok {
+		return nil, zero, errors.New("未认证的调用")
+	}
+
+	svcRef := strings.TrimSpace(in.Service)
+	if n := runeLen(svcRef); n < 1 || n > 100 {
+		return nil, zero, errors.New("service 长度须为 1-100 个字符（服务名或数字字符串 id）")
+	}
+	name := strings.TrimSpace(in.Name)
+	if n := runeLen(name); n < 1 || n > 100 {
+		return nil, zero, errors.New("name 长度须为 1-100 个字符")
+	}
+	credType := strings.ToLower(strings.TrimSpace(in.Type))
+	switch credType {
+	case "key", "bearer", "basic":
+	default:
+		return nil, zero, errors.New("type 必须为 key/bearer/basic 之一")
+	}
+	if in.Secret == "" {
+		return nil, zero, errors.New("secret 不能为空")
+	}
+	if len(in.Secret) > 8*1024 {
+		return nil, zero, errors.New("secret 长度不能超过 8 KiB")
+	}
+	if runeLen(in.Notes) > 4000 {
+		return nil, zero, errors.New("notes 长度不能超过 4000 个字符")
+	}
+	var expiresAt *string
+	if in.ExpiresAt != nil {
+		v := strings.TrimSpace(*in.ExpiresAt)
+		if v != "" {
+			if _, err := time.Parse(time.RFC3339, v); err != nil {
+				return nil, zero, errors.New("expires_at 须为合法的 RFC3339 时间")
+			}
+			expiresAt = &v
+		}
+	}
+
+	cred, err := s.svc.McpAddCredential(ctx, caller, service.McpAddCredentialInput{
+		Service:   svcRef,
+		Name:      name,
+		Type:      credType,
+		Secret:    in.Secret,
+		Notes:     in.Notes,
+		ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		// 业务错误（含 Forbidden「该 Token 未获授权登记凭据（allow_cred_write 未开启）」与 NotFound「未找到服务」）
+		// 由 toolError 映射为可读文案；非业务错误统一为「服务器内部错误」，不泄露内部细节。
+		return nil, zero, toolError("add_credential", err)
+	}
+	if cred == nil {
+		slog.Error("MCP 工具 add_credential 返回空凭据", "request_id", caller.RequestID)
+		return nil, zero, errors.New("服务器内部错误")
+	}
+
+	summary := fmt.Sprintf("凭据已登记：%s（类型 %s，脱敏值 %s）", cred.Name, cred.Type, cred.Masked)
+	out := addCredentialOutput{Summary: summary, Credential: cred}
 	return textResult(out.Summary), out, nil
 }

@@ -16,9 +16,12 @@
 - [管理接口摘要](#管理接口摘要)
 - [部署](#部署)
 - [安全说明](#安全说明)
+- [审计与可观测性](#审计与可观测性)
+- [常见状态码与故障排查](#常见状态码与故障排查)
 - [开发与测试](#开发与测试)
 - [项目结构](#项目结构)
 - [范围与待确认项](#范围与待确认项)
+- [已知限制](#已知限制)
 - [许可证](#许可证)
 
 ---
@@ -30,9 +33,9 @@
 | **超管管理页面** | 内嵌 Vue 3 SPA（登录/初始化、资产列表、资产详情、Token 管理、审计日志、设置），单账号密码登录，会话 Cookie（HttpOnly + SameSite=Strict） |
 | **资产登记** | 服务（名称、官网、控制台、文档、备注、标签）、端点（方法/URL/参数说明）、凭据（`key` / `bearer` / `basic`，可设到期日与到期提醒） |
 | **凭据保护** | AES-256-GCM 加密落库（每条独立随机 nonce，AAD 绑定固定上下文与密钥版本）；页面默认脱敏（`前3字符****后4字符`），点击"显示"调用 `reveal` 才返回明文，30 秒后自动隐藏并写审计；导入导出只携带密文 |
-| **MCP 端点** | 单一路径 `POST /mcp`，MCP Streamable HTTP 无状态传输（`Stateless=true`，逐请求鉴权，适配 2026-07-28 协议并向后兼容旧版客户端）；5 个工具：`search_apis`、`get_api`、`add_service`、`add_endpoint`、`list_tags`（只增与查，无删改） |
-| **MCP Token** | `avt_` 前缀的高熵随机 Token，库内只存前缀与 SHA-256 哈希，明文仅创建时展示一次；可重命名、开关"允许读取凭据明文"、吊销即时生效；按 Token 令牌桶限流 |
-| **审计日志** | 管理端写操作、凭据明文读取、MCP 每次工具调用（含失败）均写审计，业务写与审计同事务；没有任何删除/修改审计的接口；审计摘要不含凭据明文 |
+| **MCP 端点** | 单一路径 `POST /mcp`，MCP Streamable HTTP 无状态传输（`Stateless=true`，逐请求鉴权，适配 2026-07-28 协议并向后兼容旧版客户端）；6 个工具：`search_apis`、`get_api`、`add_service`、`add_endpoint`、`add_credential`、`list_tags`（只增与查，无删改） |
+| **MCP Token** | `avt_` 前缀的高熵随机 Token，库内只存前缀与 SHA-256 哈希，明文仅创建时展示一次；可重命名、开关"允许读取凭据明文"与"允许登记凭据"、吊销即时生效；按 Token 令牌桶限流，未认证请求另按客户端 IP 预鉴权限速 |
+| **审计日志** | 管理端写操作、凭据明文读取、认证事件（初始化/登录/登出/改密）、MCP 每次工具调用（含失败）均写审计，业务写与审计同事务；没有任何删除/修改审计的接口；审计摘要不含凭据明文 |
 | **单二进制交付** | 前端构建产物与迁移脚本经 `//go:embed` 内嵌；`CGO_ENABLED=0`；Windows / Linux（amd64、arm64）单文件直接运行，运行时零外部依赖 |
 | **备份与迁移** | `apivault backup --out` 基于 `VACUUM INTO` 做一致性热备份；JSON 全量导出/导入（可选是否含密文凭据）；启动时自动按版本迁移 |
 
@@ -135,7 +138,7 @@ $env:APIVAULT_DATA_DIR = ".\data"
 
 - **资产列表（`/`）**：关键词搜索（服务名/官网/文档/备注/标签/端点名与 URL）、标签筛选、分页；删除服务时展示级联影响（受影响端点数、凭据数）并二次确认。
 - **资产详情（`/services/:id`）**：编辑服务字段与标签；端点表格增删改；凭据区默认脱敏，点击"显示"调用 `reveal` 获取明文（30 秒后或离开页面自动隐藏）并可复制；即将到期的凭据高亮提示。
-- **Token 管理（`/tokens`）**：新建后仅展示一次明文（`avt_...`）并可复制；切换"允许读取凭据明文"开关；重命名；吊销需确认；展示最后使用时间。
+- **Token 管理（`/tokens`）**：新建后仅展示一次明文（`avt_...`）并可复制；两个开关——"允许读取凭据明文"（`allow_cred_read`，开启后该 Token 调 `get_api` 会拿到明文）与"允许登记凭据"（`allow_cred_write`，开启后该 Token 才可调用 `add_credential`）——默认均关闭；重命名；吊销需确认；展示最后使用时间。
 - **审计日志（`/audit`）**：按时间范围、来源类型（admin / mcp）/ Token 名 / 动作筛选，分页查看。
 - **设置（`/settings`）**：修改密码（需原密码，其他会话全部失效）、导出 JSON（可选是否包含密文凭据）、导入 JSON（本地预检 + 二次确认）、到期提醒天数、数据库路径与版本信息。
 
@@ -151,11 +154,18 @@ curl -sS -X POST http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-> 直接用 HTTP 调用时 `Accept` 必须同时包含 `application/json` 与 `text/event-stream`（MCP Streamable HTTP 规范要求，SDK 对缺失者返回 400）；服务端始终返回纯 JSON。标准 MCP 客户端会自动处理。`GET /mcp` 返回 405（仅支持 POST）。
+> 通过鉴权后（`Authorization: Bearer` 有效）若 `Accept` 不含 `text/event-stream`，SDK 会返回 400（MCP Streamable HTTP 规范要求 `Accept` 同时包含 `application/json` 与 `text/event-stream`；该检查在鉴权之后才发生）；服务端始终返回纯 JSON。标准 MCP 客户端会自动处理。`GET /mcp` 返回 405（仅支持 POST）。
 
 ## 接入 MCP 客户端
 
 MCP 端点为 `POST <管理地址>/mcp`，使用 Streamable HTTP 无状态传输，鉴权头为 `Authorization: Bearer avt_...`。浏览器以外的 MCP 客户端通常不发送 `Origin` 头，可直接连接；若你的客户端会发送 `Origin`，需把该 Origin 加入 `APIVAULT_ALLOWED_MCP_ORIGINS` 白名单，否则返回 403。
+
+**`/mcp` 请求处理顺序**：RequestID → `Origin` 白名单 → **未认证请求按客户端 IP 预鉴权限速** → Bearer 鉴权 → 按 Token 令牌桶限流 → 注入 Caller → MCP SDK。
+
+- **未认证请求预鉴权限速**：位于 `Origin` 校验之后、Bearer 鉴权之前，用于抵御未认证洪泛。速率与突发默认沿用 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST`（可用 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST` 单独覆盖）。
+- **超限响应**：HTTP 429，响应体 `{"error":{"code":"RATE_LIMITED","message":"..."}}`，并带 `Retry-After: 1`；**该路径不写审计**（限流本身不得放大审计表写入量）。
+- **正常客户端不受影响**：鉴权成功的请求会**归还**该 IP 的预鉴权额度。
+- **NAT 出口提示**：多个客户端共用同一 NAT 出口 IP 时，突发额度可能互相影响；确需时按上调高上述两个环境变量。
 
 通用 JSON 配置（多数支持远程 HTTP MCP 的客户端都接受 `mcpServers` + `url` + `headers` 的写法，例如 Cursor 的 `~/.cursor/mcp.json` 或项目内 `.cursor/mcp.json`）：
 
@@ -201,12 +211,15 @@ MCP 端点为 `POST <管理地址>/mcp`，使用 Streamable HTTP 无状态传输
 | 工具 | 作用 | 说明 |
 |---|---|---|
 | `search_apis` | 按关键词 / 标签搜索服务 | 返回 `id/name/tags/website/docs_url/endpoint_count/updated_at`，不返回凭据信息；`limit` 1–100，默认 20 |
-| `get_api` | 按 `id` 或 `name` 取服务详情 | 含端点列表与凭据脱敏值；仅当 Token 开启"允许读取凭据明文"时返回 `value` 并标记 `plaintext_exposed: true`，同时写审计 |
+| `get_api` | 按 `id` 或 `name` 取服务详情 | 含端点列表与凭据脱敏值；仅当 Token 开启"允许读取凭据明文"时返回 `value` 明文（对 Agent 不做脱敏）并标记 `plaintext_exposed: true`，同时写审计 |
 | `add_service` | 登记服务 | 按名称（忽略大小写与首尾空白）幂等，已存在返回 `created: false` 与已有记录 |
 | `add_endpoint` | 登记端点 | `service` 可传服务名或数字字符串 id；`(service, method, url)` 幂等，不自动创建服务 |
+| `add_credential` | 登记凭据 | 需 Token 开启"允许登记凭据"（`allow_cred_write`，默认关闭）；入参 `service`/`name`/`type`/`secret`（明文，服务端加密落库）/`notes?`/`expires_at?`；`type` ∈ `key`/`bearer`/`basic`；未授权时返回可读错误（不泄露内部细节）；响应只回显脱敏值 `masked`，不回显明文；写审计 `mcp.add_credential`（摘要不含明文） |
 | `list_tags` | 列出标签及服务数量 | 按数量降序、同数量按字母序 |
 
-MCP 工具没有删除/修改、Token 管理或审计查询能力。限流默认每 Token 60 次/分钟、突发 20（可配置），超限返回 HTTP 429 与 `Retry-After`。
+MCP 工具**只增与查**：没有删除、修改、Token 管理或审计查询工具，Agent 无法删除或修改任何资产（`add_credential` 也只做新增登记）。
+
+限流分两层：按 Token 的令牌桶默认 60 次/分钟、突发 20（可配置），超限返回 HTTP 429 与 `Retry-After`；未认证请求另按客户端 IP 预鉴权限速（见上文），超限返回 HTTP 429 与 `Retry-After: 1`。
 
 ## 配置
 
@@ -222,6 +235,8 @@ MCP 工具没有删除/修改、Token 管理或审计查询能力。限流默认
 | `APIVAULT_ALLOWED_MCP_ORIGINS` | `allowed_mcp_origins` | 空 | 逗号分隔的 MCP Origin 白名单（如 `https://app.example.com`）；为空时拒绝任何携带 `Origin` 头的 `/mcp` 请求 |
 | `APIVAULT_RATE_LIMIT_RPM` | `rate_limit_rpm` | `60` | MCP 每 Token 每分钟请求数（1–1000000） |
 | `APIVAULT_RATE_LIMIT_BURST` | `rate_limit_burst` | `20` | MCP 令牌桶突发容量（1–100000） |
+| `APIVAULT_UNAUTH_RATE_LIMIT_RPM` | `unauth_rate_limit_rpm` | `0`（沿用 `APIVAULT_RATE_LIMIT_RPM`） | 未认证 MCP 请求按客户端 IP 的预鉴权限速（次/分钟，0–1000000）；`0` 表示沿用 `APIVAULT_RATE_LIMIT_RPM`，负值拒绝启动 |
+| `APIVAULT_UNAUTH_RATE_LIMIT_BURST` | `unauth_rate_limit_burst` | `0`（沿用 `APIVAULT_RATE_LIMIT_BURST`） | 上述按 IP 限速的突发容量（0–100000）；`0` 表示沿用 `APIVAULT_RATE_LIMIT_BURST`，负值拒绝启动 |
 | `APIVAULT_EXPIRY_WARN_DAYS` | `expiry_warn_days` | `14` | 凭据到期提醒的初始阈值（1–365）；初始化后以数据库设置为准 |
 | `APIVAULT_ADMIN_INITIAL_PASSWORD` | `admin_initial_password` | 空 | 仅首次启动初始化管理员密码用；初始化后应立即移除 |
 | `APIVAULT_TRUST_PROXY` | `trust_proxy` | `false` | 是否信任 `X-Forwarded-For`（取第一个值）作为客户端 IP，用于登录限速与审计；仅在可信反代之后开启 |
@@ -260,7 +275,7 @@ MCP 工具没有删除/修改、Token 管理或审计查询能力。限流默认
 
 ## 管理接口摘要
 
-前缀 `/api/v1`，JSON 请求/响应，请求体上限 1 MiB；除 `POST /auth/setup`、`POST /auth/login`、`GET /auth/status`、`GET /healthz`、`GET /readyz` 外均需登录会话。所有非 GET 的 `/api/v1/*` 请求必须带 `X-Requested-With: XMLHttpRequest`，若带 `Origin` 头须与 `Host` 同源。错误格式统一为 `{"error":{"code":"...","message":"..."}}`。
+前缀 `/api/v1`，JSON 请求/响应，请求体上限 1 MiB；除 `POST /auth/setup`、`POST /auth/login`、`GET /auth/status`、`GET /healthz`、`GET /readyz` 外均需登录会话。所有非 GET 的 `/api/v1/*` 请求必须带 `X-Requested-With: XMLHttpRequest`；若带 `Origin` 头，其**协议与主机**都必须与本次请求的实际访问一致（协议判定见[安全说明](#安全说明)）。错误格式统一为 `{"error":{"code":"...","message":"..."}}`；所有 429 响应都带 `Retry-After`（管理端 60 秒，MCP 1 秒）。
 
 | 分组 | 接口 |
 |---|---|
@@ -329,6 +344,8 @@ docker compose logs -f apivault   # 首次启动可看到 setup_token
 
 两种反代下都应设置 `APIVAULT_COOKIE_SECURE=true` 与 `APIVAULT_TRUST_PROXY=true`，并让程序只监听 `127.0.0.1:8080`。
 
+> **必须透传 `X-Forwarded-Proto`**：管理端写请求的 Origin 同源校验同时比较协议与主机（见[安全说明](#安全说明)）。反代终止 TLS 时，若未设置 `APIVAULT_TRUST_PROXY=true` 或反代未透传 `X-Forwarded-Proto`，浏览器在 `https://` 页面发起的写请求会被判"协议不一致"而返回 403。上述两个示例文件均已透传该头。
+
 ### 备份、升级与导入导出
 
 - 升级前备份：`apivault backup --out /var/lib/apivault/backup-$(date +%F).db`（WAL 模式下不要直接复制 `apivault.db` 文件）。
@@ -339,16 +356,53 @@ docker compose logs -f apivault   # 首次启动可看到 setup_token
 
 - **主密钥**：仅从 `APIVAULT_MASTER_KEY`（或受保护的 `config.json`）读取，只在进程内存中使用；不写数据库、不写日志、不写导出文件、不回显错误信息。丢失无法找回凭据；v1 不支持密钥轮换（密文已含 `key_version` 字段为后续预留）。
 - **凭据**：AES-256-GCM 加密落库；接口与页面默认只返回脱敏值；明文仅在创建/更新、页面显式"显示"（`POST /api/v1/credentials/{id}/reveal`，响应 `Cache-Control: no-store`，写审计 `credential.reveal`）或 MCP `get_api` 且 Token 开启 `allow_cred_read` 时返回并写审计；日志、审计摘要与导出中不出现明文。
-- **Token**：只存前缀与 SHA-256 哈希，明文仅创建时展示一次；可吊销（软删除 `revoked_at`，立即失效）；审计只记 Token 名称；按 Token 令牌桶限流（默认 60 RPM / 突发 20）。
-- **会话**：Cookie `sid` 为 `HttpOnly; SameSite=Strict; Path=/`，服务端只存 SHA-256 十六进制；绝对有效期 12 小时、空闲 2 小时滑动过期；修改密码后其他会话全部失效。
-- **登录防护**：密码至少 10 位且同时含字母与数字；argon2id（m=64MiB, t=3, p=2）存储；同一 IP 15 分钟内失败 5 次后锁定至窗口结束（429）。
-- **CSRF / XSS**：SameSite=Strict Cookie + 自定义头 `X-Requested-With` + Origin 同源校验；前端不使用 `v-html`、不在 `localStorage`/`sessionStorage` 保存敏感数据、无外链 CDN；安全响应头包含 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+- **Token**：只存前缀与 SHA-256 哈希，明文仅创建时展示一次；可吊销（软删除 `revoked_at`，立即失效）；审计只记 Token 名称；按 Token 令牌桶限流（默认 60 RPM / 突发 20）；未认证 `/mcp` 请求另按客户端 IP 预鉴权限速（详见 [接入 MCP 客户端](#接入-mcp-客户端)）。
+- **会话**：Cookie `sid` 为 `HttpOnly; SameSite=Strict; Path=/`，服务端只存 SHA-256 十六进制；绝对有效期 12 小时、空闲 2 小时滑动过期；修改密码后其他会话全部失效。滑动刷新（`last_seen_at` 与空闲过期时间）采用**最小写间隔 60 秒**的限频写，不再每个请求都写库；语义不变——绝对有效期 12 小时不延长、空闲 2 小时基准不变，代价是滑动续期点最多滞后 60 秒。
+- **登录防护**：密码至少 10 位且同时含字母与数字；argon2id（m=64MiB, t=3, p=2）存储；同一 IP 15 分钟内失败 5 次后锁定至窗口结束（429，响应带 `Retry-After: 60`）。
+- **CSRF / XSS**：SameSite=Strict Cookie + 自定义头 `X-Requested-With` + Origin 同源校验（**协议与主机同时比较**，见下）；前端不使用 `v-html`、不在 `localStorage`/`sessionStorage` 保存敏感数据、无外链 CDN；安全响应头包含 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+- **Origin 同源校验含协议**：管理端写请求的 Origin 校验同时比较**协议**与**主机**。有效协议的取值：TLS 直连为 `https`；当 `APIVAULT_TRUST_PROXY=true` 且请求带 `X-Forwarded-Proto` 时取其首个值；否则为 `http`。**部署前提（重要）**：在 Caddy / Nginx 等反代终止 TLS 的场景，**必须**设置 `APIVAULT_TRUST_PROXY=true` **并由反代透传 `X-Forwarded-Proto`**，否则浏览器在 `https://` 页面发起的写请求会被判"协议不一致"而返回 403。
 - **MCP 防护**：Bearer Token 逐请求鉴权；`Origin` 必须在 `APIVAULT_ALLOWED_MCP_ORIGINS` 白名单内（未配置时拒绝任何带 `Origin` 的请求）；请求体上限 1 MiB；MCP 工具只增与查，无删改/Token/审计工具。
 - **传输与部署**：默认监听 `127.0.0.1:8080`；公网必须经 HTTPS 反代，开启 `APIVAULT_COOKIE_SECURE=true`；仅在可信反代之后才设置 `APIVAULT_TRUST_PROXY=true`；服务以非 root 用户运行；`/data` 目录与备份文件权限应限制为仅服务账号可读（含加密凭据与主密钥保护同等重要）。
-- **审计**：无任何删除或修改审计的接口；业务写操作与审计同事务。
+- **审计**：无任何删除或修改审计的接口；业务写操作与审计同事务。审计动作包括管理端写操作、凭据明文读取、认证事件与 MCP 工具调用（详见[审计与可观测性](#审计与可观测性)）。
 - **依赖**：`go.mod`/`go.sum` 锁定版本，CI 执行 `go vet`、`go test -race` 与 `govulncheck`。
 
 威胁模型与已知边界：v1 为单管理员、单进程独占 SQLite 文件；不防具备宿主机/进程内存读取权限的攻击者；不提供多实例共享同一数据库。完整部署安全清单见 [docs/DEPLOY.md](docs/DEPLOY.md)。
+
+## 审计与可观测性
+
+审计动作一览：
+
+| 动作 | 何时写入 | 摘要 |
+|---|---|---|
+| `service.*` / `endpoint.*` / `credential.*` / `token.*` / `settings.update` / `data.export` / `data.import` | 管理端对应写操作（失败也写，`status="error"`） | 参数摘要，敏感键值替换为 `***` |
+| `credential.reveal` | 页面显式"显示"凭据明文 | `credential_id=N plaintext_exposed=true` |
+| `auth.setup` | 初始化成功 | `ip=` 与 `result=ok` |
+| `auth.login` | 登录成功 / 失败 | `ip=` 与 `result=ok`/`error` |
+| `auth.logout` | 登出 | `ip=` 与 `result=ok`/`error` |
+| `auth.password_change` | 修改密码成功 / 失败 | `ip=` 与 `result=ok`/`error` |
+| `mcp.<工具名>` | 每次 MCP 工具调用（含失败） | 参数摘要（敏感键替换为 `***`） |
+| `mcp.auth` | MCP 鉴权失败 | 失败原因（不含 Token 内容） |
+
+要点：
+
+- **认证事件摘要只含 `ip=` 与 `result=`**，不含密码、密码长度或任何可用于推断密码的派生特征。
+- **被限速（429）的登录请求不写审计**，因此登录失败审计量受既有 IP 限速（15 分钟 5 次）约束，是有界的。
+- **`mcp.auth` 按客户端 IP 采样**：同一 IP 在 **60 秒窗口内只写 1 条**，其余请求仅在 debug 日志中计数（不记录 Token 内容）。目的是防止未认证洪泛放大 `audit_logs` 写入量（SQLite 写连接固定为 1）。
+- **未认证 `/mcp` 限速路径不写审计**（限流本身不得放大审计写入）。
+- 审计表无任何删除/修改接口；业务写与审计同事务（失败回滚时审计用独立事务补写）。
+
+## 常见状态码与故障排查
+
+| 现象 | 含义与处理 |
+|---|---|
+| HTTP 429 `{"error":{"code":"RATE_LIMITED",...}}` + `Retry-After: 60` | **管理端**限速（登录失败锁定：同一 IP 15 分钟内失败 5 次）。按 `Retry-After` 等待后重试；确认 `APIVAULT_TRUST_PROXY` 与反代一致，避免所有用户被记成反代 IP。 |
+| HTTP 429 `{"error":{"code":"RATE_LIMITED",...}}` + `Retry-After: 1` | **MCP** 限速：可能是按 Token 的令牌桶超限，也可能是未认证请求按客户端 IP 的预鉴权限速超限。按 `Retry-After` 重试；必要时调高 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST` 或 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST`。 |
+| HTTP 403 `FORBIDDEN` | 管理端写请求的 Origin 同源校验失败（协议或主机不一致）。反代终止 TLS 时必须设置 `APIVAULT_TRUST_PROXY=true` 并透传 `X-Forwarded-Proto`（见[安全说明](#安全说明)）。 |
+| HTTP 401 `UNAUTHORIZED`（`/mcp`） | 缺少/无效/已吊销的 `Authorization: Bearer <token>`。 |
+| HTTP 405 | `GET /mcp` 不支持，仅支持 `POST`。 |
+| HTTP 400（`/mcp`） | 通过鉴权后 `Accept` 不含 `text/event-stream`（MCP Streamable HTTP 规范要求同时含 `application/json`）。 |
+
+所有 429 响应都带 `Retry-After`（管理端 60 秒，MCP 1 秒）。
 
 ## 开发与测试
 
@@ -397,7 +451,7 @@ internal/migrate/           内嵌迁移 SQL 与迁移执行器
 internal/audit/             审计写入与查询
 internal/service/           业务逻辑（校验、幂等、事务、审计、脱敏）
 internal/httpapi/           管理 REST、会话与中间件、静态资源与 SPA 回退
-internal/mcpserver/         MCP 无状态端点、5 个工具、Origin 校验与限流
+internal/mcpserver/         MCP 无状态端点、6 个工具、Origin 校验与限流
 internal/web/               //go:embed 前端产物（dist/）与占位/嵌入入口
 internal/model/             领域模型与导入导出结构
 internal/apperr/            统一错误类型
@@ -413,14 +467,24 @@ Dockerfile / docker-compose.yml / .dockerignore
 
 按技术需求 §15，v1 明确的行为与范围如下：
 
-- **`allow_cred_write` 字段预留不生效**：MCP 5 个工具中不含凭据登记/修改工具，v1 仅支持在管理页面登记凭据；Token 的该开关仅保存与展示，不影响任何行为（后续版本可能新增 `add_credential` 或移除该开关）。
-- **凭据纳入 v1 且默认对 Agent 只读脱敏**：仅当 Token 开启"允许读取凭据明文"时，`get_api` 才返回明文并写审计。
+- **Agent 可登记凭据（需显式授权）**：v1 提供第 6 个 MCP 工具 `add_credential`，由 Token 的 `allow_cred_write` 开关授权（默认 `0` 关闭，**开启后该 Token 才可调用**）；未授权时返回可读错误且不写入任何数据。
+- **凭据纳入 v1，对 Agent 不做脱敏读取**：`allow_cred_read` 开启（默认 `0`）时 `get_api` 直接返回凭据明文（`value`）并标记 `plaintext_exposed: true`，同时写审计；关闭时仅返回脱敏值。
+- **Agent 侧只增不改不删**：MCP 工具集只有新增与查询类工具，**不提供任何删除或修改工具**，Agent 无法删除或修改任何资产。
 - **导入语义为全量覆盖**：`POST /api/v1/settings/import` 单事务内清空并重建资产数据及到期提醒天数；不导入管理员密码、MCP Token、会话、审计日志；不提供"合并导入"。
 - **Windows 服务化内置子命令（`apivault service ...`）为 P1**：v1 仅提供 `sc.exe`/NSSM 文档方案。
 - **`mcp-stdio` 子命令为 P1**：v1 未提供，请使用远程 HTTP 方式接入。
 - **MCP 仅暴露 Tools**：未注册任何 Resource 或 Prompt；`resources/list`、`prompts/list` 由 SDK 返回空集合（不返回任何条目）。
 - **主密钥轮换不在 v1 范围内**。
 - 非目标：调试器/请求重放、网关/代理/Mock、监控告警、用量费用报表、多用户与 RBAC、OAuth、MCP 删改工具、OpenAPI/Postman 导入、GraphQL/gRPC 建模、多实例共享同一 SQLite 文件。
+
+## 已知限制
+
+- **审计表无保留策略（v1 未实现）**：v1 **未实现** `audit_logs` 的自动保留/清理策略，审计表会随写入单调增长。请按需定期导出（设置页可导出资产，但**审计不随导出一并清空**），或在停机窗口处理；如需保留策略请记入后续需求。
+- **跨 IP 的分布式爆破无总量上界**：登录失败审计对**单个 IP** 有界（15 分钟 5 次），但**跨 IP 的分布式爆破**其 `auth.login` 失败审计总量仍无上界。建议在反代层对 `/mcp` 与登录入口做 IP 级限速/黑名单。
+- **会话滑动续期最多滞后 60 秒**：滑动刷新采用 60 秒最小写间隔，代价是会话的滑动续期点最多滞后 60 秒（绝对有效期与空闲基准不变）。
+- **MCP 未认证限速按出口 IP 计**：多个客户端共用同一 NAT 出口 IP 时，突发额度可能互相影响；可调高 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST`。
+- **主密钥不可轮换**：v1 不支持密钥轮换（密文已含 `key_version` 字段为后续预留）。
+- **单进程独占 SQLite**：不提供多实例共享同一数据库文件。
 
 ## 许可证
 

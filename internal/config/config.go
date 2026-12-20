@@ -29,14 +29,18 @@ const (
 
 // Config 是进程生效配置。
 type Config struct {
-	ListenAddr           string
-	DataDir              string
-	DBPath               string
-	MasterKey            string
-	CookieSecure         bool
-	AllowedMCPOrigins    []string
-	RateLimitRPM         int
-	RateLimitBurst       int
+	ListenAddr        string
+	DataDir           string
+	DBPath            string
+	MasterKey         string
+	CookieSecure      bool
+	AllowedMCPOrigins []string
+	RateLimitRPM      int
+	RateLimitBurst    int
+	// UnauthRateLimitRPM/UnauthRateLimitBurst 是"未认证请求"按客户端 IP 的预鉴权限速。
+	// 0 或未设置表示沿用 RateLimitRPM / RateLimitBurst。
+	UnauthRateLimitRPM   int
+	UnauthRateLimitBurst int
 	ExpiryWarnDays       int
 	AdminInitialPassword string
 	TrustProxy           bool
@@ -54,19 +58,23 @@ func (c *Config) ParseMasterKey() ([]byte, error) {
 
 // fileConfig 是 config.json 的结构，键名为去前缀小写。
 type fileConfig struct {
-	ListenAddr           *string         `json:"listen_addr"`
-	DataDir              *string         `json:"data_dir"`
-	DBPath               *string         `json:"db_path"`
-	MasterKey            *string         `json:"master_key"`
-	CookieSecure         *bool           `json:"cookie_secure"`
-	AllowedMCPOrigins    json.RawMessage `json:"allowed_mcp_origins"`
-	RateLimitRPM         *int            `json:"rate_limit_rpm"`
-	RateLimitBurst       *int            `json:"rate_limit_burst"`
-	ExpiryWarnDays       *int            `json:"expiry_warn_days"`
-	AdminInitialPassword *string         `json:"admin_initial_password"`
-	TrustProxy           *bool           `json:"trust_proxy"`
-	LogLevel             *string         `json:"log_level"`
-	ReadPoolSize         *int            `json:"read_pool_size"`
+	ListenAddr        *string         `json:"listen_addr"`
+	DataDir           *string         `json:"data_dir"`
+	DBPath            *string         `json:"db_path"`
+	MasterKey         *string         `json:"master_key"`
+	CookieSecure      *bool           `json:"cookie_secure"`
+	AllowedMCPOrigins json.RawMessage `json:"allowed_mcp_origins"`
+	RateLimitRPM      *int            `json:"rate_limit_rpm"`
+	RateLimitBurst    *int            `json:"rate_limit_burst"`
+	// UnauthRateLimitRPM/UnauthRateLimitBurst 对应未认证请求按 IP 的预鉴权限速；
+	// 0 或未设置表示沿用 RateLimitRPM / RateLimitBurst。
+	UnauthRateLimitRPM   *int    `json:"unauth_rate_limit_rpm"`
+	UnauthRateLimitBurst *int    `json:"unauth_rate_limit_burst"`
+	ExpiryWarnDays       *int    `json:"expiry_warn_days"`
+	AdminInitialPassword *string `json:"admin_initial_password"`
+	TrustProxy           *bool   `json:"trust_proxy"`
+	LogLevel             *string `json:"log_level"`
+	ReadPoolSize         *int    `json:"read_pool_size"`
 }
 
 // Load 从进程环境与二进制同目录 config.json 加载配置。
@@ -156,6 +164,12 @@ func applyFileConfig(cfg *Config, fc *fileConfig) error {
 	if fc.RateLimitBurst != nil {
 		cfg.RateLimitBurst = *fc.RateLimitBurst
 	}
+	if fc.UnauthRateLimitRPM != nil {
+		cfg.UnauthRateLimitRPM = *fc.UnauthRateLimitRPM
+	}
+	if fc.UnauthRateLimitBurst != nil {
+		cfg.UnauthRateLimitBurst = *fc.UnauthRateLimitBurst
+	}
 	if fc.ExpiryWarnDays != nil {
 		cfg.ExpiryWarnDays = *fc.ExpiryWarnDays
 	}
@@ -230,6 +244,21 @@ func applyEnvConfig(cfg *Config, getenv func(string) string) error {
 			return errors.New("环境变量 APIVAULT_RATE_LIMIT_BURST 必须为整数")
 		}
 		cfg.RateLimitBurst = n
+	}
+	// 未认证请求（/mcp 预鉴权）的按 IP 限速：0 或未设置表示沿用按 Token 的限流参数。
+	if v := strings.TrimSpace(getenv("APIVAULT_UNAUTH_RATE_LIMIT_RPM")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return errors.New("环境变量 APIVAULT_UNAUTH_RATE_LIMIT_RPM 必须为整数")
+		}
+		cfg.UnauthRateLimitRPM = n
+	}
+	if v := strings.TrimSpace(getenv("APIVAULT_UNAUTH_RATE_LIMIT_BURST")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return errors.New("环境变量 APIVAULT_UNAUTH_RATE_LIMIT_BURST 必须为整数")
+		}
+		cfg.UnauthRateLimitBurst = n
 	}
 	if v := strings.TrimSpace(getenv("APIVAULT_EXPIRY_WARN_DAYS")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -324,6 +353,13 @@ func validate(cfg *Config) error {
 	}
 	if cfg.RateLimitBurst < 1 || cfg.RateLimitBurst > 100000 {
 		return errors.New("APIVAULT_RATE_LIMIT_BURST 必须在 1-100000 之间")
+	}
+	// 未认证请求限速：0 表示沿用按 Token 的限流参数；显式设置时按同样区间校验。
+	if cfg.UnauthRateLimitRPM < 0 || cfg.UnauthRateLimitRPM > 1000000 {
+		return errors.New("APIVAULT_UNAUTH_RATE_LIMIT_RPM 必须在 0-1000000 之间（0 表示沿用 RATE_LIMIT_RPM）")
+	}
+	if cfg.UnauthRateLimitBurst < 0 || cfg.UnauthRateLimitBurst > 100000 {
+		return errors.New("APIVAULT_UNAUTH_RATE_LIMIT_BURST 必须在 0-100000 之间（0 表示沿用 RATE_LIMIT_BURST）")
 	}
 	if cfg.ExpiryWarnDays < 1 || cfg.ExpiryWarnDays > 365 {
 		return errors.New("APIVAULT_EXPIRY_WARN_DAYS 必须在 1-365 之间")

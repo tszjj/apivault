@@ -26,7 +26,7 @@
 - [ ] 已用 `apivault keygen` 生成主密钥，并离线备份到密码管理器/密钥库（**唯一不可再生资产**）。
 - [ ] 确定 数据目录（Linux 推荐 `/var/lib/apivault`，Windows 推荐 `C:\ProgramData\apivault`）与监听地址（默认 `127.0.0.1:8080`）。
 - [ ] 公网/团队访问已准备域名与 TLS 证书（Caddy 自动申请或 Nginx + 已有证书）。
-- [ ] 反代场景已规划设置 `APIVAULT_COOKIE_SECURE=true`、`APIVAULT_TRUST_PROXY=true`。
+- [ ] 反代场景已规划设置 `APIVAULT_COOKIE_SECURE=true`、`APIVAULT_TRUST_PROXY=true`，**并确认反代透传 `X-Forwarded-Proto`**（缺失会导致 https 页面写请求 403）。
 - [ ] 已确认没有把主密钥写入仓库、镜像、`docker-compose.yml` 文件或备份脚本明文参数中。
 - [ ] 数据目录与备份仅服务账号可读（SQLite 文件含加密凭据；主密钥丢失/泄露的影响级别等同于凭据本身）。
 
@@ -50,7 +50,9 @@
 
 **子命令一览**：`apivault serve`（默认）、`apivault keygen`、`apivault version`、`apivault backup --out <path>`。`mcp-stdio` 与 `service install|...` 为 P1 规划，v1 未实现。
 
-**`config.json` 读取位置**：与可执行文件同目录（不是当前工作目录）。优先级为 环境变量 > `config.json` > 默认值。键名为去掉 `APIVAULT_` 前缀的小写形式（`listen_addr`、`data_dir`、`db_path`、`master_key`、`cookie_secure`、`allowed_mcp_origins`、`rate_limit_rpm`、`rate_limit_burst`、`expiry_warn_days`、`admin_initial_password`、`trust_proxy`、`log_level`、`read_pool_size`）。
+**`config.json` 读取位置**：与可执行文件同目录（不是当前工作目录）。优先级为 环境变量 > `config.json` > 默认值。全部配置项均支持环境变量与 `config.json`（键名为去掉 `APIVAULT_` 前缀的小写形式）：`listen_addr`、`data_dir`、`db_path`、`master_key`、`cookie_secure`、`allowed_mcp_origins`、`rate_limit_rpm`、`rate_limit_burst`、`unauth_rate_limit_rpm`、`unauth_rate_limit_burst`、`expiry_warn_days`、`admin_initial_password`、`trust_proxy`、`log_level`、`read_pool_size`。
+
+> 未认证限速的两个配置项 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST`（`config.json` 键：`unauth_rate_limit_rpm` / `unauth_rate_limit_burst`）环境变量与 `config.json` 均可配置，默认 `0`，即沿用 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST`。
 
 ## 3. Linux 部署（systemd）
 
@@ -288,6 +290,13 @@ docker run --rm --entrypoint /apivault -v apivault-data:/data \
 4. 请求体上限 1 MiB（与程序限制一致）；
 5. 不修改 `/api/v1/*` 与 `/mcp` 的请求/响应体，不缓存 `/api/`、`/mcp`。
 
+> **必须透传 `X-Forwarded-Proto`（重要）**：管理端写请求的 Origin 同源校验现在同时比较**协议**与**主机**。有效协议的判定为：TLS 直连 → `https`；`APIVAULT_TRUST_PROXY=true` 且请求带 `X-Forwarded-Proto` → 取其首个值；否则 → `http`。
+> 因此，在 Caddy / Nginx 等**反代终止 TLS** 的场景，**必须**同时满足：
+> - 程序侧设置 `APIVAULT_TRUST_PROXY=true`；
+> - 反代侧透传 `X-Forwarded-Proto`（见 §6.1 / §6.2 示例，已包含）。
+>
+> 任一条件缺失，浏览器在 `https://` 页面发起的写请求都会被判为"协议不一致"并返回 **403 FORBIDDEN**（`{"error":{"code":"FORBIDDEN","message":"请求来源 Origin 协议与实际访问协议不一致"}}`）。
+
 ### 6.1 Caddy
 
 使用 [`deploy/Caddyfile`](../deploy/Caddyfile)：替换 `apivault.example.com` 为实际域名，`upstream` 为 `127.0.0.1:8080`（或容器名 `apivault:8080`），放到 `/etc/caddy/Caddyfile` 后：
@@ -306,16 +315,20 @@ Caddy 会自动申请/续期证书并自动追加 `X-Forwarded-For`、`X-Forward
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-要点已写在示例中：`client_max_body_size 1m;`、`proxy_set_header Host $http_host;`（保留端口，保证 Origin 同源校验正确）、`X-Forwarded-For $proxy_add_x_forwarded_for`、`X-Forwarded-Proto $scheme`。
+要点已写在示例中：`client_max_body_size 1m;`、`proxy_set_header Host $http_host;`（保留端口，保证 Origin 同源校验正确）、`X-Forwarded-For $proxy_add_x_forwarded_for`、`X-Forwarded-Proto $scheme`（**必需**：Origin 同源校验会比较协议）。
 
 ### 6.3 对应环境变量
+
+> 全部配置项均支持环境变量与 `config.json`（键名为去掉 `APIVAULT_` 前缀的小写形式）；下表列出与反代部署最相关的几项。
 
 | 变量 | 反代场景取值 | 说明 |
 |---|---|---|
 | `APIVAULT_COOKIE_SECURE` | `true` | 会话 Cookie 带 `Secure`，仅 HTTPS 发送 |
-| `APIVAULT_TRUST_PROXY` | `true` | 取 `X-Forwarded-For` 第一个值作为客户端 IP（登录限速、审计、MCP 限速审计按真实 IP）。**仅当程序只监听回环/私有网络且反代可信时开启**，否则客户端可伪造该头 |
+| `APIVAULT_TRUST_PROXY` | `true` | 取 `X-Forwarded-For` 第一个值作为客户端 IP（登录限速、审计、MCP 限速审计按真实 IP）；同时启用 `X-Forwarded-Proto` 参与 Origin **协议**同源校验。**仅当程序只监听回环/私有网络且反代可信时开启**，否则客户端可伪造该头 |
 | `APIVAULT_ALLOWED_MCP_ORIGINS` | 可选 | 浏览器型 MCP 客户端才会带 `Origin`；非浏览器 Agent 不需要。配置为逗号分隔的精确 Origin（如 `https://app.example.com`） |
 | `APIVAULT_LISTEN_ADDR` | `127.0.0.1:8080` | 只让反代访问 |
+| `APIVAULT_UNAUTH_RATE_LIMIT_RPM` | 可选（默认 `0`，沿用 `APIVAULT_RATE_LIMIT_RPM`） | 未认证 `/mcp` 请求按客户端 IP 的预鉴权限速（次/分钟，0–1000000）；`0` = 沿用 `APIVAULT_RATE_LIMIT_RPM`，负值拒绝启动。环境变量与 `config.json`（键 `unauth_rate_limit_rpm`）均可配置 |
+| `APIVAULT_UNAUTH_RATE_LIMIT_BURST` | 可选（默认 `0`，沿用 `APIVAULT_RATE_LIMIT_BURST`） | 上述按 IP 限速的突发容量（0–100000）；`0` = 沿用 `APIVAULT_RATE_LIMIT_BURST`，负值拒绝启动。环境变量与 `config.json`（键 `unauth_rate_limit_burst`）均可配置 |
 
 > 若客户端同时经反代访问并做了 Cookie 重写/多级代理，请确认 `Origin` 与 `Host` 的一致性（例如统一使用无端口的标准 443 域名）。
 
@@ -327,6 +340,31 @@ sudo nginx -t && sudo systemctl reload nginx
 4. 配置 MCP 客户端（示例见 [README.md](../README.md#接入-mcp-客户端)），端点 `https://<域名>/mcp`，请求头 `Authorization: Bearer avt_...`。
 5. 用 `tools/list` 验证；再在页面登记一个服务与端点，让 Agent 执行 `search_apis` / `get_api` 验证闭环。
 6. 在 **审计日志** 中确认出现 `mcp.search_apis`、`mcp.get_api` 等记录（无凭据明文）。
+
+### 7.1 MCP 工具与 Token 授权
+
+v1 提供 **6 个 MCP 工具**（只增与查，无任何删除/修改工具）：`search_apis`、`get_api`、`add_service`、`add_endpoint`、`add_credential`、`list_tags`。
+
+Token 上有两个授权开关（默认均为关闭，需在 **Token 管理** 页显式开启）：
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `allow_cred_read`（允许读取凭据明文） | 关闭 | 开启后该 Token 调用 `get_api` 直接返回凭据明文（对 Agent 不做脱敏）并写审计；关闭时只返回脱敏值 |
+| `allow_cred_write`（允许登记凭据） | 关闭 | 开启后该 Token 才可调用 `add_credential` 登记凭据；未开启时调用返回可读错误且不写入任何数据 |
+
+`add_credential` 入参：`service`（服务名或数字 id）、`name`、`type`（`key`/`bearer`/`basic`）、`secret`（明文，服务端加密落库）、`notes?`、`expires_at?`；响应只回显脱敏值 `masked`，不回显明文，并写审计 `mcp.add_credential`（摘要不含明文）。
+
+> 按最小权限原则：仅在确需 Agent 登记凭据的 Token 上开启 `allow_cred_write`；开启 `allow_cred_read` 的 Token 应定期审查审计中的 `mcp.get_api` 明文读取记录。
+
+### 7.2 未认证洪泛防护
+
+`/mcp` 的请求处理顺序为：RequestID → `Origin` 白名单 → **未认证请求按客户端 IP 预鉴权限速** → Bearer 鉴权 → 按 Token 令牌桶限流 → 注入 Caller → MCP SDK。
+
+- **未认证请求按客户端 IP 预鉴权限速**：速率与突发默认沿用 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST`（即 60 次/分钟、突发 20），可用 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST` 单独覆盖（环境变量与 `config.json` 均可配置；负值拒绝启动）。
+- **超限响应**：HTTP 429，响应体 `{"error":{"code":"RATE_LIMITED","message":"请求过于频繁，请稍后重试"}}`，带 `Retry-After: 1`。**该路径不写审计**（限流本身不得放大审计表写入量）。
+- **正常客户端不受影响**：鉴权成功的请求会归还该 IP 的预鉴权额度。
+- **鉴权失败审计按 IP 采样**：`mcp.auth`（MCP 鉴权失败）在**同一 IP 的 60 秒窗口内只写 1 条**，其余请求仅在 debug 日志中计数（不记录 Token 内容）。这避免了未认证洪泛放大 `audit_logs` 写入量（SQLite 写连接固定为 1）。
+- **NAT 出口提示**：多个客户端共用同一 NAT 出口 IP 时，突发额度可能互相影响；确需时按上调高上述两个环境变量。
 
 ## 8. 主密钥管理
 
@@ -399,6 +437,32 @@ curl -fsS http://127.0.0.1:8080/readyz
   - `GET /readyz`：就绪探针，校验 DB 可读、主密钥已加载、迁移完成，否则 503（无鉴权）。
 - 建议的外部检查：`*/1min curl -fsS http://127.0.0.1:8080/readyz` 或 systemd `WatchdogSec` 方式监控进程存活。
 
+### 11.1 审计运维
+
+审计动作与摘要口径：
+
+| 动作 | 何时写入 | 摘要 |
+|---|---|---|
+| `service.*` / `endpoint.*` / `credential.*` / `token.*` / `settings.update` / `data.export` / `data.import` | 管理端对应写操作（失败也写，`status="error"`） | 参数摘要，敏感键值替换为 `***` |
+| `credential.reveal` | 页面显式"显示"凭据明文 | `credential_id=N plaintext_exposed=true` |
+| `auth.setup` | 初始化成功 | `ip=` 与 `result=ok` |
+| `auth.login` | 登录成功 / 失败 | `ip=` 与 `result=ok`/`error` |
+| `auth.logout` | 登出 | `ip=` 与 `result=ok`/`error` |
+| `auth.password_change` | 修改密码成功 / 失败 | `ip=` 与 `result=ok`/`error` |
+| `mcp.<工具名>` | 每次 MCP 工具调用（含失败） | 参数摘要（敏感键替换为 `***`） |
+| `mcp.auth` | MCP 鉴权失败 | 失败原因（不含 Token 内容） |
+
+- 认证事件摘要**只含** `ip=` 与 `result=`，不含密码或其长度特征。
+- 被限速（429）的登录请求**不写审计**，因此登录失败审计量受既有 IP 限速（15 分钟 5 次）约束，是有界的。
+- `mcp.auth` 按客户端 IP **采样**：同一 IP 在 60 秒窗口内只写 1 条，其余仅在 debug 日志中计数。
+- 未认证 `/mcp` 限速路径**不写审计**。
+
+> **已知限制：审计表无保留策略（v1 未实现）**
+> v1 **未实现** `audit_logs` 的自动保留/清理策略，审计表会随写入单调增长（SQLite 写连接固定为 1，写入吞吐有限）。运维建议：
+> - 按需定期导出（设置页可导出资产，但**审计不随导出一并清空**），或在停机窗口处理；
+> - 如需保留策略（如按时间或条数滚动清理），请记入后续需求——v1 未提供该能力；
+> - **跨 IP 的分布式爆破**：`auth.login` 失败审计对单 IP 有界（15 分钟 5 次），但跨 IP 分布式爆破的失败审计总量仍无上界。建议在反代层对 `/mcp` 与登录入口做 IP 级限速/黑名单。
+
 ## 12. 常见问题（FAQ）
 
 **Q1：启动直接退出，提示 `APIVAULT_MASTER_KEY 无效`？**
@@ -411,7 +475,8 @@ A：确认服务已监听（`systemctl status apivault`、`curl http://127.0.0.1
 A：多为 Cookie `Secure` 与访问协议不匹配：HTTPS 反代应设置 `APIVAULT_COOKIE_SECURE=true` 且浏览器以 `https://` 访问；若暂未上 HTTPS 则保持 `false`。
 
 **Q4：页面操作返回 403 `FORBIDDEN`？**
-A：CSRF 校验失败。检查反代是否保留了原始 `Host`（Nginx 用 `$http_host`）、是否改写了 `Origin`，以及浏览器是否通过同一域名访问（不要混用 IP 与域名）。前端请求已自动带 `X-Requested-With: XMLHttpRequest`。
+A：CSRF / Origin 同源校验失败。检查反代是否保留了原始 `Host`（Nginx 用 `$http_host`）、是否改写了 `Origin`，以及浏览器是否通过同一域名访问（不要混用 IP 与域名）。前端请求已自动带 `X-Requested-With: XMLHttpRequest`。
+**若响应信息为"请求来源 Origin 协议与实际访问协议不一致"**：反代终止 TLS 的场景下必须设置 `APIVAULT_TRUST_PROXY=true` **并**由反代透传 `X-Forwarded-Proto`（见 §6），否则 https 页面的写请求会被判协议不一致而 403。
 
 **Q5：MCP 请求返回 403？**
 A：请求带了 `Origin` 头但不在 `APIVAULT_ALLOWED_MCP_ORIGINS` 中（未配置时任何带 `Origin` 的请求都会被拒绝）。将客户端发送的 Origin 精确加入白名单（逗号分隔），或使用不带 `Origin` 的原生 MCP 客户端。
@@ -420,13 +485,15 @@ A：请求带了 `Origin` 头但不在 `APIVAULT_ALLOWED_MCP_ORIGINS` 中（未�
 A：缺少/格式错误的 `Authorization: Bearer <token>`，Token 不存在或已被吊销。Token 明文只在创建时展示一次，丢失请吊销后新建。
 
 **Q7：MCP 返回 429？**
-A：超出每 Token 限流（默认 60 次/分钟、突发 20），按 `Retry-After` 重试；可调整 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST`。
+A：两种可能，均带 `Retry-After`：
+- 按 Token 的令牌桶超限（默认 60 次/分钟、突发 20）——按 `Retry-After` 重试，可调整 `APIVAULT_RATE_LIMIT_RPM` / `APIVAULT_RATE_LIMIT_BURST`；
+- 未认证请求按客户端 IP 的预鉴权限速超限——同样按 `Retry-After` 重试，可调整 `APIVAULT_UNAUTH_RATE_LIMIT_RPM` / `APIVAULT_UNAUTH_RATE_LIMIT_BURST`（默认沿用按 Token 的参数）。注意多个客户端共用同一 NAT 出口 IP 时突发额度会互相影响。
 
 **Q8：导入后凭据都显示不可用/`****`？**
 A：导入实例的主密钥与导出时不同。密文与 nonce 依赖同一主密钥解密；请恢复正确主密钥，或重新录入凭据。程序不会因此崩溃。
 
 **Q9：登录被锁定 429？**
-A：同一 IP 15 分钟内失败 5 次会锁定到窗口结束。等待窗口结束，或重启进程（失败计数在内存中）；确认 `APIVAULT_TRUST_PROXY` 配置与反代一致，避免所有用户被记成反代 IP。
+A：同一 IP 15 分钟内失败 5 次会锁定到窗口结束，响应带 `Retry-After: 60`。等待窗口结束，或重启进程（失败计数在内存中）；确认 `APIVAULT_TRUST_PROXY` 配置与反代一致，避免所有用户被记成反代 IP。
 
 **Q10：`backup --out` 失败？**
 A：常见原因：目标路径不可写/被占用（`ReadWritePaths` 未包含目标目录，systemd `ProtectSystem=strict` 下请把备份写到数据目录内或调整 `ReadWritePaths`）；`--out` 指向了数据库文件本身；配置缺少主密钥导致 `config.Load` 校验失败（执行前加载环境文件）。注意目标文件已存在时会被删除覆盖，无需担心"文件已存在"报错。
@@ -440,17 +507,24 @@ A：不可以。v1 为单进程独占数据库（写连接固定为 1）。多�
 **Q13：忘记管理员密码怎么办？**
 A：v1 没有重置密码命令；如确需重置，只能备份后重建数据库（资产可通过 JSON 导出/导入迁移，Token 需重建）。管理员密码策略与账号信息存放在 `settings` 表（argon2id 哈希）。
 
+**Q14：Agent 调用 `add_credential` 被拒？**
+A：调用方 Token 的 `allow_cred_write` 未开启（默认关闭）。在 **Token 管理** 页为该 Token 打开"允许登记凭据"后重试；未开启时调用不会写入任何数据。
+
+**Q15：审计表越来越大怎么办？**
+A：v1 **未实现** `audit_logs` 的自动保留/清理策略，审计表会随写入单调增长（详见 §11.1）。按需定期导出或在停机窗口处理。
+
 ## 13. 安全检查清单
 
 部署完成与例行巡检时逐项确认：
 
 - [ ] 主密钥仅存在于受保护的环境文件/环境变量/ACL 受限配置文件中；已离线备份；未出现在仓库、镜像层、日志、脚本参数中。
 - [ ] 公网/团队访问全程 HTTPS（Caddy/Nginx 终止 TLS）；程序只监听 `127.0.0.1:8080`；`APIVAULT_COOKIE_SECURE=true`。
-- [ ] 反代可信时才开启 `APIVAULT_TRUST_PROXY=true`；反代保留原始 `Host` 并传递 `X-Forwarded-For`/`X-Forwarded-Proto`；`client_max_body_size 1m`。
+- [ ] 反代可信时才开启 `APIVAULT_TRUST_PROXY=true`；反代保留原始 `Host` 并传递 `X-Forwarded-For`/**`X-Forwarded-Proto`**；`client_max_body_size 1m`。**缺 `X-Forwarded-Proto` 会导致 https 页面的写请求被判"协议不一致"而 403。**
 - [ ] 初始化已完成；`APIVAULT_ADMIN_INITIAL_PASSWORD` 已移除；首次 `setup_token` 所属日志已按敏感信息处理/轮转。
 - [ ] 管理员密码强口令且未复用；登录失败锁定生效。
-- [ ] MCP Token 按用途分发、最小权限（默认不开"允许读取凭据明文"，仅确需的 Token 开启并定期审查审计中的 `mcp.get_api` 明文读取记录）；离职/暴露即时吊销。
-- [ ] 审计日志定期查阅（`credential.reveal`、`mcp.auth` 失败、`token.*`）；审计无删除接口，妥善备份数据库。
+- [ ] MCP Token 按用途分发、最小权限（默认不开"允许读取凭据明文"与"允许登记凭据"，仅确需的 Token 开启并定期审查审计中的 `mcp.get_api` 明文读取记录）；离职/暴露即时吊销。
+- [ ] 审计日志定期查阅（`credential.reveal`、`mcp.auth` 失败、`auth.login`/`auth.logout`/`auth.password_change`、`token.*`）；审计无删除接口，妥善备份数据库。
+- [ ] 已了解审计表**无自动保留策略**（v1 未实现）：按需定期导出或在停机窗口处理；反代层对 `/mcp` 与登录入口做 IP 级限速/黑名单（防跨 IP 分布式爆破）。
 - [ ] 数据目录、备份文件权限仅服务账号可读；备份文件离线/异地保存，且与主密钥分开存放。
 - [ ] 服务以非 root 运行（systemd `User=apivault` 或容器 uid 65532）；systemd 加固项保持启用。
 - [ ] 已配置每日备份（`apivault backup --out`）并演练过一次恢复。

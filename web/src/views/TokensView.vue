@@ -187,7 +187,7 @@ async function toggleFlag(tk, field, value) {
     if (field === 'allow_cred_read') {
       toastSuccess(value ? `已允许 Token「${tk.name}」读取凭据明文` : `已禁止 Token「${tk.name}」读取凭据明文`)
     } else {
-      toastSuccess(value ? '已开启凭据写开关（v1 预留，暂不生效）' : '已关闭凭据写开关（v1 预留，暂不生效）')
+      toastSuccess(value ? `已允许 Token「${tk.name}」通过 MCP 登记凭据（add_credential）` : `已禁止 Token「${tk.name}」通过 MCP 登记凭据（add_credential）`)
     }
   } catch (err) {
     tk[field] = prev
@@ -241,7 +241,7 @@ async function confirmRevoke() {
     <div class="alert alert-info">
       MCP 客户端需携带请求头 <code>Authorization: Bearer &lt;Token&gt;</code> 访问 <code>/mcp</code>。
       「凭据读」开关允许该 Token 在 <code>get_api</code> 中获取凭据明文（会写入审计）；
-      「凭据写」开关为 v1 预留字段，<strong>暂不生效</strong>。
+      「凭据写」开关允许该 Agent 通过 MCP 登记凭据（<code>add_credential</code>），默认关闭。
     </div>
 
     <div v-if="loadError" class="alert alert-error stack" role="alert">
@@ -272,7 +272,7 @@ async function confirmRevoke() {
               <th>凭据读</th>
               <th>
                 凭据写
-                <span class="th-note">v1 预留，不生效</span>
+                <span class="th-note">允许登记凭据</span>
               </th>
               <th>最后使用</th>
               <th>状态</th>
@@ -300,12 +300,12 @@ async function confirmRevoke() {
                 </label>
               </td>
               <td>
-                <label class="switch" :title="isActive(tk) ? 'v1 预留字段，暂不生效' : '已吊销的 Token 不可修改'">
+                <label class="switch" :title="isActive(tk) ? '允许该 Agent 通过 MCP 登记凭据（add_credential）' : '已吊销的 Token 不可修改'">
                   <input
                     type="checkbox"
                     :checked="tk.allow_cred_write"
                     :disabled="!isActive(tk) || !!toggling[tk.id + ':allow_cred_write']"
-                    :aria-label="`允许 Token ${tk.name} 写入凭据（v1 预留）`"
+                    :aria-label="`允许 Token ${tk.name} 通过 MCP 登记凭据（add_credential）`"
                     @change="toggleFlag(tk, 'allow_cred_write', $event.target.checked)"
                   />
                   <span class="switch-track" aria-hidden="true"></span>

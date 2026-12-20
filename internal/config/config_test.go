@@ -149,6 +149,76 @@ func TestLoadPrecedenceFileThenEnv(t *testing.T) {
 	}
 }
 
+// TestUnauthRateLimitEnv 验证未认证请求限速环境变量：默认 0（沿用按 Token 的限流参数），可显式覆盖。
+func TestUnauthRateLimitEnv(t *testing.T) {
+	dir := t.TempDir()
+
+	// 默认：0 表示沿用
+	cfg, err := LoadFrom(envFromMap(map[string]string{"APIVAULT_MASTER_KEY": validKey()}), dir)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.UnauthRateLimitRPM != 0 || cfg.UnauthRateLimitBurst != 0 {
+		t.Fatalf("未认证限速默认应为 0（沿用按 Token 的限流参数）: %+v", cfg)
+	}
+
+	// 显式覆盖
+	env := map[string]string{
+		"APIVAULT_MASTER_KEY":              validKey(),
+		"APIVAULT_UNAUTH_RATE_LIMIT_RPM":   "120",
+		"APIVAULT_UNAUTH_RATE_LIMIT_BURST": "40",
+	}
+	cfg, err = LoadFrom(envFromMap(env), dir)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.UnauthRateLimitRPM != 120 || cfg.UnauthRateLimitBurst != 40 {
+		t.Fatalf("未认证限速环境变量未生效: %+v", cfg)
+	}
+
+	// 非法值应报错
+	for _, bad := range []map[string]string{
+		{"APIVAULT_UNAUTH_RATE_LIMIT_RPM": "abc"},
+		{"APIVAULT_UNAUTH_RATE_LIMIT_BURST": "abc"},
+		{"APIVAULT_UNAUTH_RATE_LIMIT_RPM": "-1"},
+		{"APIVAULT_UNAUTH_RATE_LIMIT_BURST": "-1"},
+		{"APIVAULT_UNAUTH_RATE_LIMIT_RPM": "1000001"},
+		{"APIVAULT_UNAUTH_RATE_LIMIT_BURST": "100001"},
+	} {
+		bad["APIVAULT_MASTER_KEY"] = validKey()
+		if _, err := LoadFrom(envFromMap(bad), dir); err == nil {
+			t.Errorf("非法未认证限速配置应报错: %+v", bad)
+		}
+	}
+}
+
+func TestUnauthRateLimitInConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	raw := []byte(`{"master_key":"` + validKey() + `","unauth_rate_limit_rpm":120,"unauth_rate_limit_burst":40}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err := LoadFrom(envFromMap(nil), dir)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.UnauthRateLimitRPM != 120 || cfg.UnauthRateLimitBurst != 40 {
+		t.Fatalf("config.json 中的未认证限速键未生效: %+v", cfg)
+	}
+	// 环境变量优先级高于 config.json
+	cfg, err = LoadFrom(envFromMap(map[string]string{
+		"APIVAULT_MASTER_KEY":              validKey(),
+		"APIVAULT_UNAUTH_RATE_LIMIT_RPM":   "7",
+		"APIVAULT_UNAUTH_RATE_LIMIT_BURST": "3",
+	}), dir)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.UnauthRateLimitRPM != 7 || cfg.UnauthRateLimitBurst != 3 {
+		t.Fatalf("环境变量应覆盖 config.json 中的未认证限速键: %+v", cfg)
+	}
+}
+
 func TestOriginsAsCommaStringInFile(t *testing.T) {
 	dir := t.TempDir()
 	raw := []byte(`{"master_key":"` + validKey() + `","allowed_mcp_origins":"https://x.example, https://y.example"}`)

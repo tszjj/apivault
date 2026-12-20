@@ -85,13 +85,18 @@ func adminCaller() model.Caller {
 	return model.Caller{SourceType: "admin", Name: "admin", RequestID: "req-admin-1"}
 }
 
+// adminCallerIP 返回带客户端 IP 的管理端调用者（登录限速按 IP 隔离时使用）。
+func adminCallerIP(ip string) model.Caller {
+	return model.Caller{SourceType: "admin", Name: "admin", RequestID: "req-admin-1", IP: ip}
+}
+
 func mcpCaller(name string, allowRead bool) model.Caller {
 	return model.Caller{SourceType: "mcp", Name: name, TokenID: 1, AllowCredRead: allowRead, RequestID: "req-mcp-1", IP: "127.0.0.1"}
 }
 
 func (e *testEnv) setupAdmin() {
 	e.t.Helper()
-	if err := e.svc.Setup(e.ctx(), "setup-token-123", "AdminPass123!"); err != nil {
+	if err := e.svc.Setup(e.ctx(), "setup-token-123", "AdminPass123!", adminCaller()); err != nil {
 		e.t.Fatalf("Setup: %v", err)
 	}
 }

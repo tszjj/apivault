@@ -11,18 +11,37 @@ import (
 // MaxSummaryLen 审计摘要最大字符数（按 rune 计）。
 const MaxSummaryLen = 500
 
-// sensitiveKeywords 键名（小写）包含其中任一子串时，其值替换为 "***"。
-var sensitiveKeywords = []string{"secret", "password", "token", "credential", "key"}
+// sensitiveKeys 是需要脱敏的**精确键名集合**（比较时统一转小写）。
+// 由子串匹配改为精确匹配，避免 "keyword"、"monkey" 等正常字段名被误脱敏。
+var sensitiveKeys = map[string]struct{}{
+	"secret":        {},
+	"secrets":       {},
+	"password":      {},
+	"old_password":  {},
+	"new_password":  {},
+	"passwd":        {},
+	"pwd":           {},
+	"token":         {},
+	"access_token":  {},
+	"refresh_token": {},
+	"api_key":       {},
+	"apikey":        {},
+	"key":           {},
+	"private_key":   {},
+	"secret_key":    {},
+	"credential":    {},
+	"credentials":   {},
+	"authorization": {},
+	"cookie":        {},
+	"session":       {},
+	"sid":           {},
+	"master_key":    {},
+}
 
-// IsSensitiveKey 判断键名是否敏感（不区分大小写，子串匹配）。
+// IsSensitiveKey 判断键名是否敏感（不区分大小写，精确匹配键名集合）。
 func IsSensitiveKey(key string) bool {
-	lk := strings.ToLower(key)
-	for _, kw := range sensitiveKeywords {
-		if strings.Contains(lk, kw) {
-			return true
-		}
-	}
-	return false
+	_, ok := sensitiveKeys[strings.ToLower(strings.TrimSpace(key))]
+	return ok
 }
 
 // Truncate 按 rune 截断字符串至 max 个字符；max <= 0 时不做截断。

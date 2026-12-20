@@ -243,11 +243,13 @@ func runServe() int {
 		TrustProxy:   cfg.TrustProxy,
 	})
 	mcpSrv := mcpserver.New(svc, mcpserver.Config{
-		AllowedOrigins: cfg.AllowedMCPOrigins,
-		RateLimitRPM:   cfg.RateLimitRPM,
-		RateLimitBurst: cfg.RateLimitBurst,
-		TrustProxy:     cfg.TrustProxy,
-		Version:        version,
+		AllowedOrigins:       cfg.AllowedMCPOrigins,
+		RateLimitRPM:         cfg.RateLimitRPM,
+		RateLimitBurst:       cfg.RateLimitBurst,
+		UnauthRateLimitRPM:   cfg.UnauthRateLimitRPM,
+		UnauthRateLimitBurst: cfg.UnauthRateLimitBurst,
+		TrustProxy:           cfg.TrustProxy,
+		Version:              version,
 	})
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpSrv.Handler())

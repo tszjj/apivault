@@ -90,12 +90,13 @@ type Settings struct {
 
 // Caller 描述一次调用的来源，用于审计与权限判断。
 type Caller struct {
-	SourceType    string // "admin" | "mcp"
-	Name          string // "admin" 或 Token 名称
-	TokenID       int64
-	AllowCredRead bool
-	RequestID     string
-	IP            string
+	SourceType     string // "admin" | "mcp"
+	Name           string // "admin" 或 Token 名称
+	TokenID        int64
+	AllowCredRead  bool
+	AllowCredWrite bool // MCP add_credential 的唯一授权闸门（默认关闭）
+	RequestID      string
+	IP             string
 }
 
 type TagCount struct {

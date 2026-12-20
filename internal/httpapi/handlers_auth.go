@@ -31,7 +31,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request, _ map[s
 		s.writeError(w, r, ae)
 		return
 	}
-	if err := s.svc.Setup(r.Context(), req.SetupToken, req.Password); err != nil {
+	if err := s.svc.Setup(r.Context(), req.SetupToken, req.Password, s.caller(r)); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -53,7 +53,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request, _ map[s
 		s.writeError(w, r, ae)
 		return
 	}
-	token, expiresAt, err := s.svc.Login(r.Context(), req.Password, clientIP(r, s.cfg.TrustProxy))
+	token, expiresAt, err := s.svc.Login(r.Context(), req.Password, s.caller(r))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -84,7 +84,7 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	token := sessionFrom(r.Context())
-	if err := s.svc.Logout(r.Context(), token); err != nil {
+	if err := s.svc.Logout(r.Context(), token, s.caller(r)); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -111,7 +111,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, _ 
 		s.writeError(w, r, ae)
 		return
 	}
-	if err := s.svc.ChangePassword(r.Context(), sessionFrom(r.Context()), req.OldPassword, req.NewPassword); err != nil {
+	if err := s.svc.ChangePassword(r.Context(), sessionFrom(r.Context()), req.OldPassword, req.NewPassword, s.caller(r)); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
