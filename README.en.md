@@ -115,7 +115,7 @@ By default it listens on `127.0.0.1:8080` and creates `./data/apivault.db` (over
 
 ### 3. First-run setup
 
-On the first start (before setup is completed) the process prints a one-time `setup_token=...` in its startup log. Open <http://127.0.0.1:8080> in a browser, enter the setup token and choose an admin password (at least 10 characters, containing both letters and digits). After setup, `/api/v1/auth/setup` returns 410.
+On the first start (before setup is completed) the process prints a one-time `setup_token=...` in its startup log. Until setup is completed, every start generates and prints a fresh token for that process (the old one dies with the process); nothing is printed once setup is complete. Open <http://127.0.0.1:8080> in a browser, enter the setup token and choose an admin password (at least 10 characters, containing both letters and digits). After setup, `/api/v1/auth/setup` returns 410.
 
 Alternatively, set `APIVAULT_ADMIN_INITIAL_PASSWORD` before the very first start to initialize the admin password directly (still subject to the password policy); remove the variable right after the first successful start.
 
@@ -135,9 +135,11 @@ Create a token under **Tokens**, save the one-time plaintext `avt_...`, then lis
 curl -sS -X POST http://127.0.0.1:8080/mcp \
   -H "Authorization: Bearer avt_your_token" \
   -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
+  -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
+
+> With raw HTTP, `Accept` must include both `application/json` and `text/event-stream` (required by the MCP Streamable HTTP spec; the SDK returns 400 otherwise). The server always answers with plain JSON. Standard MCP clients handle this automatically. `GET /mcp` returns 405 (POST only).
 
 ## Connect MCP clients
 
@@ -240,7 +242,7 @@ Precedence: **environment variables > `config.json` next to the binary > default
 | `apivault serve` | Start the server (default subcommand; `serve` may be omitted) |
 | `apivault keygen` | Print a new master key (one base64 line) |
 | `apivault version` | Print `apivault <version> (<commit>, <date>)` |
-| `apivault backup --out <path>` | Consistent backup via `VACUUM INTO` (loads the normal config, including master key and data dir) |
+| `apivault backup --out <path>` | Consistent backup via `VACUUM INTO` (loads the normal config, including master key and data dir; an existing target file is removed and overwritten; must not point at the live database file) |
 | `apivault mcp-stdio` | **Planned for P1, not available in v1** |
 | `apivault service install\|uninstall\|start\|stop` | **Planned for P1, not available in v1** (see [docs/DEPLOY.md](docs/DEPLOY.md) for Windows service workarounds) |
 
@@ -356,6 +358,8 @@ go test -race ./...
 
 # end-to-end tests (tests/ drive the real binary; build bin/apivault or .exe first)
 go test ./tests/... -v
+# or use the helper scripts (PowerShell): .\scripts\run-tests.ps1
+# benchmark (1,000 services / 10,000 endpoints; skipped by default): .\scripts\bench.ps1
 ```
 
 Windows PowerShell (no gcc, so no `-race` locally):
@@ -402,6 +406,7 @@ Per §15 of the technical requirements, v1 behaves as follows:
 - **Import is a full overwrite**: `POST /api/v1/settings/import` clears and rebuilds asset data and the expiry warning days inside one transaction; admin password, MCP tokens, sessions, and audit logs are not imported; there is no merge-import mode.
 - **Built-in Windows service subcommand (`apivault service ...`) is P1**: v1 ships the `sc.exe`/NSSM documentation approach only.
 - **`mcp-stdio` subcommand is P1**: not available in v1; use remote HTTP instead.
+- **MCP exposes tools only**: no resources or prompts are registered; `resources/list` and `prompts/list` return empty collections from the SDK (no entries).
 - **Master key rotation is out of scope for v1.**
 - Non-goals: debugger/request replay, gateway/proxy/mock, monitoring/alerting, usage/cost reports, multi-user RBAC, OAuth, MCP mutation tools, OpenAPI/Postman import, GraphQL/gRPC modeling, and multiple instances sharing one SQLite file.
 

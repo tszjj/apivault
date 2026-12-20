@@ -59,6 +59,23 @@ jobs:
       - name: go test -race
         run: go test -race ./...
 
+      - name: 关键包覆盖率门禁（crypto / service / httpapi / mcpserver ≥ 70%）
+        run: |
+          set -e
+          for pkg in ./internal/crypto/ ./internal/service/; do
+            out=$(go test "$pkg" -count=1 -cover)
+            echo "$out"
+            pct=$(echo "$out" | sed -n 's/.*coverage: \([0-9.]*\)%.*/\1/p' | tail -n 1)
+            awk -v p="$pct" -v pkg="$pkg" 'BEGIN { if (p+0 < 70) { printf "%s 覆盖率低于 70%%: %s%%\n", pkg, p; exit 1 } }'
+          done
+          # httpapi / mcpserver 通过进程内装配测试归因覆盖率（tests/inprocess_test.go）
+          for pkg in apivault/internal/httpapi apivault/internal/mcpserver; do
+            out=$(go test ./tests/ -run TestInProcess -count=1 -coverpkg="$pkg" -cover)
+            echo "$out"
+            pct=$(echo "$out" | sed -n 's/.*coverage: \([0-9.]*\)%.*/\1/p' | tail -n 1)
+            awk -v p="$pct" -v pkg="$pkg" 'BEGIN { if (p+0 < 70) { printf "%s 覆盖率低于 70%%: %s%%\n", pkg, p; exit 1 } }'
+          done
+
       - name: go build
         run: go build ./...
 

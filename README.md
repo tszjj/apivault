@@ -123,7 +123,7 @@ $env:APIVAULT_DATA_DIR = ".\data"
 
 ### 3. 首次初始化
 
-首次启动且尚未初始化时，进程会在启动日志中打印一次性 `setup_token=...`（仅首次输出）。打开浏览器访问 <http://127.0.0.1:8080>：
+首次启动且尚未初始化时，进程会在启动日志中打印一次性 `setup_token=...`（在完成初始化之前，每次启动都会为本次进程生成并输出一个新的 token，旧 token 随进程退出失效；初始化完成后不再输出）。打开浏览器访问 <http://127.0.0.1:8080>：
 
 1. 页面自动识别为"初始化"状态；
 2. 输入日志里的 setup token，并设置管理员密码（至少 10 位，且同时包含字母与数字）；
@@ -147,9 +147,11 @@ $env:APIVAULT_DATA_DIR = ".\data"
 curl -sS -X POST http://127.0.0.1:8080/mcp \
   -H "Authorization: Bearer avt_你的Token" \
   -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
+  -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
+
+> 直接用 HTTP 调用时 `Accept` 必须同时包含 `application/json` 与 `text/event-stream`（MCP Streamable HTTP 规范要求，SDK 对缺失者返回 400）；服务端始终返回纯 JSON。标准 MCP 客户端会自动处理。`GET /mcp` 返回 405（仅支持 POST）。
 
 ## 接入 MCP 客户端
 
@@ -252,7 +254,7 @@ MCP 工具没有删除/修改、Token 管理或审计查询能力。限流默认
 | `apivault serve` | 启动服务（默认子命令，可省略 `serve`） |
 | `apivault keygen` | 生成主密钥，仅输出一行 base64 |
 | `apivault version` | 输出 `apivault <version> (<commit>, <date>)` |
-| `apivault backup --out <path>` | 对当前数据库执行 `VACUUM INTO` 一致性备份（需能加载配置，包括主密钥与数据目录） |
+| `apivault backup --out <path>` | 对当前数据库执行 `VACUUM INTO` 一致性备份（需能加载配置，包括主密钥与数据目录；目标文件已存在时会被先删除覆盖，不能指向数据库文件本身） |
 | `apivault mcp-stdio` | **P1 规划，v1 未提供** |
 | `apivault service install\|uninstall\|start\|stop` | **P1 规划，v1 未提供**（Windows 服务化见 [docs/DEPLOY.md](docs/DEPLOY.md)） |
 
@@ -368,6 +370,8 @@ go test -race ./...
 
 # 端到端测试（tests/ 下通过真实二进制验证管理与 MCP 接口，需先构建 bin/apivault 或 .exe）
 go test ./tests/... -v
+# 或使用脚本一键构建并运行（PowerShell）：.\scripts\run-tests.ps1
+# 基准测试（1,000 服务 / 10,000 端点，默认跳过，需显式开启）：.\scripts\bench.ps1
 ```
 
 Windows PowerShell（本地无 gcc 时不加 `-race`）：
@@ -414,6 +418,7 @@ Dockerfile / docker-compose.yml / .dockerignore
 - **导入语义为全量覆盖**：`POST /api/v1/settings/import` 单事务内清空并重建资产数据及到期提醒天数；不导入管理员密码、MCP Token、会话、审计日志；不提供"合并导入"。
 - **Windows 服务化内置子命令（`apivault service ...`）为 P1**：v1 仅提供 `sc.exe`/NSSM 文档方案。
 - **`mcp-stdio` 子命令为 P1**：v1 未提供，请使用远程 HTTP 方式接入。
+- **MCP 仅暴露 Tools**：未注册任何 Resource 或 Prompt；`resources/list`、`prompts/list` 由 SDK 返回空集合（不返回任何条目）。
 - **主密钥轮换不在 v1 范围内**。
 - 非目标：调试器/请求重放、网关/代理/Mock、监控告警、用量费用报表、多用户与 RBAC、OAuth、MCP 删改工具、OpenAPI/Postman 导入、GraphQL/gRPC 建模、多实例共享同一 SQLite 文件。
 

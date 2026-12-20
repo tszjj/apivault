@@ -89,7 +89,7 @@ sudo systemctl status apivault --no-pager
 journalctl -u apivault -f
 ```
 
-首次启动且未设置 `APIVAULT_ADMIN_INITIAL_PASSWORD` 时，日志中会出现一次 `setup_token=...`，用它打开页面完成初始化（见 [§7](#7-首次初始化与-mcp-接入)）。
+首次启动且未设置 `APIVAULT_ADMIN_INITIAL_PASSWORD` 时，日志中会出现 `setup_token=...`（在完成初始化之前，每次启动都会为本次进程生成并输出一个新的 token，进程退出即失效；初始化完成后不再输出），用它打开页面完成初始化（见 [§7](#7-首次初始化与-mcp-接入)）。
 
 `deploy/apivault.service` 要点：
 
@@ -186,7 +186,7 @@ C:\nssm\nssm.exe start apivault
 
 注意：
 - `AppEnvironmentExtra` 会把主密钥存放在服务注册表配置中，需保证本机管理员权限受控；也可改用 `C:\apivault\config.json` 的 `master_key`（同样需限制文件 ACL）。
-- 首次日志中的 `setup_token` 会出现在 `C:\apivault\logs\apivault.log`（或 `nssm` 界面配置的日志文件）中，初始化完成后不会再次输出。
+- 首次日志中的 `setup_token` 会出现在 `C:\apivault\logs\apivault.log`（或 `nssm` 界面配置的日志文件）中；未完成初始化前每次重启都会输出新的 token，初始化完成后不再输出。
 - 限制配置/数据目录 ACL，仅 SYSTEM、Administrators 与服务账号可读：
 
 ```powershell
@@ -321,7 +321,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ## 7. 首次初始化与 MCP 接入
 
-1. 启动后查看日志中的 `setup_token=...`（`journalctl -u apivault`、`docker compose logs apivault`、NSSM 日志文件），或使用预先设置的 `APIVAULT_ADMIN_INITIAL_PASSWORD` 免 token 初始化（初始化后务必移除该变量/配置）。
+1. 启动后查看日志中的 `setup_token=...`（`journalctl -u apivault`、`docker compose logs apivault`、NSSM 日志文件；未初始化前每次启动都会生成新 token，重启后旧 token 失效），或使用预先设置的 `APIVAULT_ADMIN_INITIAL_PASSWORD` 免 token 初始化（初始化后务必移除该变量/配置，且不要在日志/脚本参数中回显）。
 2. 浏览器访问管理地址 → 输入 setup token 与新密码（≥10 位且同时含字母与数字）→ 登录。
 3. 在 **Token 管理** 新建 MCP Token，复制一次性明文 `avt_...`。
 4. 配置 MCP 客户端（示例见 [README.md](../README.md#接入-mcp-客户端)），端点 `https://<域名>/mcp`，请求头 `Authorization: Bearer avt_...`。
@@ -353,8 +353,9 @@ ls -l /var/lib/apivault/*.bak 2>/dev/null; ls -l /var/lib/apivault/backup-*.db
 
 说明：
 - `backup --out <path>` 通过 `VACUUM INTO` 生成一致的单文件快照；等价的手工命令也可在 `sqlite3` 中执行 `VACUUM INTO '/path/backup.db';`。
-- 备份文件包含加密凭据与元数据，**拿到备份 + 主密钥即可解密凭据**，请按敏感文件保护与传输（权限 0600）。
-- 目标文件不能已存在（SQLite `VACUUM INTO` 要求），每次使用新文件名。
+- 备份文件包含加密凭据与元数据，**拿到备份 + 主密钥即可解密凭据**，请按敏感文件保护与传输（权限 0600；`backup` 会在生成后把文件权限收紧为 0600，生成瞬间受进程 `UMask=0077` 保护）。
+- 目标路径若已存在同名文件，`backup` 会先删除旧文件再生成新快照（即覆盖）；请确认不会误覆盖重要文件，定时备份建议使用带日期的新文件名。
+- 不能把 `--out` 指向当前数据库文件本身（程序会拒绝）。
 - 建议：每日定时备份 + 备份文件异地/离线留存；备份脚本里不要写死主密钥参数（从环境文件读取）。
 
 ### 9.2 从备份恢复
@@ -392,7 +393,7 @@ curl -fsS http://127.0.0.1:8080/readyz
 
 - 日志为 `slog` 结构化输出到 stdout/stderr，由 systemd `journald`、Docker 日志或 NSSM 重定向收集。`APIVAULT_LOG_LEVEL=debug|info|warn|error`。
 - 日志不包含主密钥、管理员密码、MCP Token 明文、凭据明文、会话 Cookie 值、请求体凭据；访问日志含方法、路径、状态码、耗时、客户端 IP、`request_id`。
-- 首次启动日志包含一次 `setup_token=...`：初始化完成后请按敏感日志处理（限制日志读取权限，必要时轮转日志）。
+- 未初始化前每次启动日志都会包含一个新的 `setup_token=...`（进程退出即失效）：初始化完成后请按敏感日志处理（限制日志读取权限，必要时轮转日志）。
 - 探针：
   - `GET /healthz`：存活探针，恒 200（无鉴权）；
   - `GET /readyz`：就绪探针，校验 DB 可读、主密钥已加载、迁移完成，否则 503（无鉴权）。
@@ -428,7 +429,7 @@ A：导入实例的主密钥与导出时不同。密文与 nonce 依赖同一主
 A：同一 IP 15 分钟内失败 5 次会锁定到窗口结束。等待窗口结束，或重启进程（失败计数在内存中）；确认 `APIVAULT_TRUST_PROXY` 配置与反代一致，避免所有用户被记成反代 IP。
 
 **Q10：`backup --out` 失败？**
-A：常见原因：目标文件已存在（换新文件名）；数据目录/目标目录不可写（`ReadWritePaths` 未包含目标目录，systemd `ProtectSystem=strict` 下请把备份写到数据目录内或调整 `ReadWritePaths`）；配置缺少主密钥导致 `config.Load` 校验失败（执行前加载环境文件）。
+A：常见原因：目标路径不可写/被占用（`ReadWritePaths` 未包含目标目录，systemd `ProtectSystem=strict` 下请把备份写到数据目录内或调整 `ReadWritePaths`）；`--out` 指向了数据库文件本身；配置缺少主密钥导致 `config.Load` 校验失败（执行前加载环境文件）。注意目标文件已存在时会被删除覆盖，无需担心"文件已存在"报错。
 
 **Q11：Windows 上 `sc.exe start apivault` 报 1053？**
 A：见 [§4.2](#42-scexe-服务注册模板) 的说明，v1 使用 NSSM/WinSW 或任务计划程序包装。
