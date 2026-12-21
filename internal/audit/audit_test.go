@@ -25,7 +25,7 @@ func TestTruncate(t *testing.T) {
 
 func TestIsSensitiveKey(t *testing.T) {
 	// 精确键名匹配：命中集合内的键名视为敏感。
-	for _, k := range []string{"secret", "Secret", "password", "old_password", "new_password", "token", "api_key", "apikey", "key", "private_key", "credential", "credentials", "authorization", "cookie", "session", "sid", "access_token", "refresh_token", "master_key"} {
+	for _, k := range []string{"secret", "secret2", "Secret2", "password", "old_password", "new_password", "token", "api_key", "apikey", "key", "private_key", "credential", "credentials", "authorization", "cookie", "session", "sid", "access_token", "refresh_token", "master_key"} {
 		if !IsSensitiveKey(k) {
 			t.Errorf("键 %q 应视为敏感", k)
 		}
@@ -43,6 +43,7 @@ func TestSensitiveKeyExactRedaction(t *testing.T) {
 	out := Summarize(map[string]any{
 		"keyword":  "weather",
 		"secret":   "super-secret-value",
+		"secret2":  "second-secret-value",
 		"password": "p@ssw0rd",
 		"token":    "avt_secret_token",
 		"tag":      "prod",
@@ -50,12 +51,12 @@ func TestSensitiveKeyExactRedaction(t *testing.T) {
 	if !strings.Contains(out, `"keyword":"weather"`) {
 		t.Fatalf("keyword 应保留原值: %s", out)
 	}
-	for _, k := range []string{"secret", "password", "token"} {
+	for _, k := range []string{"secret", "secret2", "password", "token"} {
 		if !strings.Contains(out, `"`+k+`":"***"`) {
 			t.Fatalf("键 %s 应被替换为 ***: %s", k, out)
 		}
 	}
-	for _, leak := range []string{"super-secret-value", "p@ssw0rd", "avt_secret_token"} {
+	for _, leak := range []string{"super-secret-value", "second-secret-value", "p@ssw0rd", "avt_secret_token"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("摘要泄露敏感值 %q: %s", leak, out)
 		}

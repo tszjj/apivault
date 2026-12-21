@@ -15,6 +15,7 @@ const MaxSummaryLen = 500
 // 由子串匹配改为精确匹配，避免 "keyword"、"monkey" 等正常字段名被误脱敏。
 var sensitiveKeys = map[string]struct{}{
 	"secret":        {},
+	"secret2":       {},
 	"secrets":       {},
 	"password":      {},
 	"old_password":  {},

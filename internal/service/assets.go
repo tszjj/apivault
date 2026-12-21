@@ -63,8 +63,10 @@ func serviceListRowToModel(r store.ServiceListRow, tags []string) model.Service 
 	}
 }
 
-// credentialToModel 将凭据行转为对外模型：默认脱敏（解密失败时 Masked="****" 不报错）；
-// reveal=true 且解密成功时填充 Value 明文。第二个返回值表示是否解密成功。
+const credentialKeyVersion = 1
+
+// credentialToModel 将凭据行转为对外模型：默认脱敏（任一存在的密文解密失败时不报错，只降级为 ****）；
+// reveal=true 且所有存在的密文都解密成功时填充 Value/Value2 明文。第二个返回值表示是否解密成功。
 func (s *Service) credentialToModel(r store.CredentialRow, threshold string, reveal bool) (model.Credential, bool) {
 	mc := model.Credential{
 		ID:        r.ID,
@@ -77,17 +79,63 @@ func (s *Service) credentialToModel(r store.CredentialRow, threshold string, rev
 		CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt,
 	}
-	plain, err := s.cipher.Decrypt(r.ServiceID, r.ID, r.KeyVersion, r.Ciphertext, r.Nonce)
-	if err != nil {
+	has1 := len(r.Value1Ciphertext) > 0
+	has1Nonce := len(r.Value1Nonce) > 0
+	if has1 != has1Nonce {
 		mc.Masked = "****"
+		mc.Masked2 = "****"
 		return mc, false
 	}
-	mc.Masked = crypto.MaskSecret(plain)
+	plain2, err := s.cipher.Decrypt(r.ServiceID, r.ID, r.KeyVersion, r.Value2Ciphertext, r.Value2Nonce)
+	if err != nil {
+		if has1 {
+			mc.Masked = "****"
+		}
+		mc.Masked2 = "****"
+		return mc, false
+	}
+	if has1 {
+		plain1, derr := s.cipher.Decrypt(r.ServiceID, r.ID, r.KeyVersion, r.Value1Ciphertext, r.Value1Nonce)
+		if derr != nil {
+			mc.Masked = "****"
+			mc.Masked2 = "****"
+			return mc, false
+		}
+		mc.Masked = crypto.MaskSecret(plain1)
+		if reveal {
+			mc.Value = plain1
+		}
+	}
+	mc.Masked2 = crypto.MaskSecret(plain2)
 	if reveal {
-		mc.Value = plain
+		mc.Value2 = plain2
 		return mc, true
 	}
 	return mc, false
+}
+
+// maskCredentialValue 对存在的凭据值脱敏；空值返回空字符串，不展示无意义的 ****。
+func maskCredentialValue(plain string) string {
+	if plain == "" {
+		return ""
+	}
+	return crypto.MaskSecret(plain)
+}
+
+// encryptCredentialValues 按双值语义加密凭据：第一值可为空，第二值必填。
+// 两个值复用同一加密函数与 AAD，各自生成独立 nonce。
+func (s *Service) encryptCredentialValues(serviceID, credentialID int64, secret, secret2 string) (v1ct, v1nonce, v2ct, v2nonce []byte, err error) {
+	if secret != "" {
+		v1ct, v1nonce, err = s.cipher.Encrypt(serviceID, credentialID, credentialKeyVersion, secret)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	v2ct, v2nonce, err = s.cipher.Encrypt(serviceID, credentialID, credentialKeyVersion, secret2)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return v1ct, v1nonce, v2ct, v2nonce, nil
 }
 
 // buildServiceDetail 组装服务详情（标签、端点、凭据脱敏）。
@@ -519,10 +567,10 @@ func (s *Service) DeleteEndpoint(ctx context.Context, c model.Caller, id int64) 
 
 // ---------- 凭据 ----------
 
-// CreateCredential 新增凭据：明文立即加密落库，响应仅含脱敏值；审计摘要中 secret 恒为 ***。
+// CreateCredential 新增凭据：明文值立即加密落库（第一值可为空），响应仅含脱敏值；审计摘要中两个 secret 恒为 ***。
 func (s *Service) CreateCredential(ctx context.Context, c model.Caller, serviceID int64, in CredentialInput) (*model.Credential, error) {
 	start := time.Now()
-	preSummary := fmt.Sprintf("service_id=%d type=%q name=%q secret=***", serviceID, strings.TrimSpace(in.Type), strings.TrimSpace(in.Name))
+	preSummary := fmt.Sprintf("service_id=%d type=%q name=%q secret=*** secret2=***", serviceID, strings.TrimSpace(in.Type), strings.TrimSpace(in.Name))
 	now := s.nowSec()
 	norm, err := validateCredentialInput(in, true)
 	if err != nil {
@@ -534,9 +582,8 @@ func (s *Service) CreateCredential(ctx context.Context, c model.Caller, serviceI
 		s.auditFailure(ctx, c, "credential.create", "credential", "", preSummary, start, err)
 		return nil, err
 	}
-	summary := fmt.Sprintf("service_id=%d type=%s name=%q expires_at=%q secret=***", serviceID, norm.Type, norm.Name, ptrStr(norm.ExpiresAt))
-	const keyVersion = 1
-	ciphertext, nonce, err := s.cipher.Encrypt(serviceID, 0, keyVersion, norm.Secret)
+	summary := fmt.Sprintf("service_id=%d type=%s name=%q expires_at=%q secret=*** secret2=***", serviceID, norm.Type, norm.Name, ptrStr(norm.ExpiresAt))
+	v1ct, v1nonce, v2ct, v2nonce, err := s.encryptCredentialValues(serviceID, 0, norm.Secret, norm.Secret2)
 	if err != nil {
 		ae := apperr.Internal("服务器内部错误")
 		s.auditFailure(ctx, c, "credential.create", "credential", "", preSummary, start, ae)
@@ -553,16 +600,18 @@ func (s *Service) CreateCredential(ctx context.Context, c model.Caller, serviceI
 			return apperr.NotFound("资源不存在")
 		}
 		row := &store.CredentialRow{
-			ServiceID:  serviceID,
-			Type:       norm.Type,
-			Name:       norm.Name,
-			Ciphertext: ciphertext,
-			Nonce:      nonce,
-			KeyVersion: keyVersion,
-			ExpiresAt:  norm.ExpiresAt,
-			Notes:      norm.Notes,
-			CreatedAt:  nowStr,
-			UpdatedAt:  nowStr,
+			ServiceID:        serviceID,
+			Type:             norm.Type,
+			Name:             norm.Name,
+			Value1Ciphertext: v1ct,
+			Value1Nonce:      v1nonce,
+			Value2Ciphertext: v2ct,
+			Value2Nonce:      v2nonce,
+			KeyVersion:       credentialKeyVersion,
+			ExpiresAt:        norm.ExpiresAt,
+			Notes:            norm.Notes,
+			CreatedAt:        nowStr,
+			UpdatedAt:        nowStr,
 		}
 		id, err := s.st.InsertCredential(ctx, tx, row)
 		if err != nil {
@@ -580,7 +629,6 @@ func (s *Service) CreateCredential(ctx context.Context, c model.Caller, serviceI
 			return err
 		}
 		mc, _ := s.credentialToModel(*row, s.expiryThreshold(warnDays), false)
-		mc.Masked = crypto.MaskSecret(norm.Secret)
 		created = &mc
 		return nil
 	})
@@ -592,7 +640,8 @@ func (s *Service) CreateCredential(ctx context.Context, c model.Caller, serviceI
 	return created, nil
 }
 
-// UpdateCredential 更新凭据；secret 为空时保留原密文。
+// UpdateCredential 更新凭据；某个值为空时保留原密文。
+// 仅填写一个值时只替换对应密文；迁移遗留记录可通过补填第一值完成升级。
 func (s *Service) UpdateCredential(ctx context.Context, c model.Caller, id int64, in CredentialInput) (*model.Credential, error) {
 	start := time.Now()
 	preSummary := fmt.Sprintf("credential_id=%d type=%q name=%q", id, strings.TrimSpace(in.Type), strings.TrimSpace(in.Name))
@@ -607,10 +656,11 @@ func (s *Service) UpdateCredential(ctx context.Context, c model.Caller, id int64
 		s.auditFailure(ctx, c, "credential.update", "credential", idStr(id), preSummary, start, err)
 		return nil, err
 	}
-	secretChanged := len(norm.Secret) > 0
-	secretPart := "secret_unchanged=true"
-	if secretChanged {
-		secretPart = "secret=***"
+	changed1 := len(norm.Secret) > 0
+	changed2 := len(norm.Secret2) > 0
+	secretPart := "secret_unchanged=true secret2_unchanged=true"
+	if changed1 || changed2 {
+		secretPart = "secret=*** secret2=***"
 	}
 	summary := fmt.Sprintf("credential_id=%d type=%s name=%q expires_at=%q %s", id, norm.Type, norm.Name, ptrStr(norm.ExpiresAt), secretPart)
 	nowStr := formatTS(now)
@@ -623,19 +673,27 @@ func (s *Service) UpdateCredential(ctx context.Context, c model.Caller, id int64
 		if row == nil {
 			return apperr.NotFound("资源不存在")
 		}
+		if err := validateCredentialUpdateSecrets(norm, row.Type); err != nil {
+			return err
+		}
 		// 到期时间须晚于当前时间；若沿用原值（未修改）则允许已过期的凭据继续编辑其他字段
 		if !expiresAfter(norm.ExpiresAt, now) && (row.ExpiresAt == nil || *row.ExpiresAt != ptrStr(norm.ExpiresAt)) {
 			return apperr.Validation("到期时间必须晚于当前时间")
 		}
-		if secretChanged {
-			const keyVersion = 1
-			ct, nonce, err := s.cipher.Encrypt(row.ServiceID, row.ID, keyVersion, norm.Secret)
+		if changed1 || changed2 {
+			v1ct, v1nonce, v2ct, v2nonce, err := s.encryptCredentialValues(row.ServiceID, row.ID, norm.Secret, norm.Secret2)
 			if err != nil {
 				return err
 			}
-			row.Ciphertext = ct
-			row.Nonce = nonce
-			row.KeyVersion = keyVersion
+			if changed1 {
+				row.Value1Ciphertext = v1ct
+				row.Value1Nonce = v1nonce
+			}
+			if changed2 {
+				row.Value2Ciphertext = v2ct
+				row.Value2Nonce = v2nonce
+			}
+			row.KeyVersion = credentialKeyVersion
 		}
 		row.Type = norm.Type
 		row.Name = norm.Name
@@ -653,9 +711,6 @@ func (s *Service) UpdateCredential(ctx context.Context, c model.Caller, id int64
 			return err
 		}
 		mc, _ := s.credentialToModel(*row, s.expiryThreshold(warnDays), false)
-		if secretChanged {
-			mc.Masked = crypto.MaskSecret(norm.Secret)
-		}
 		updated = &mc
 		return nil
 	})
@@ -698,18 +753,18 @@ func (s *Service) DeleteCredential(ctx context.Context, c model.Caller, id int64
 	return nil
 }
 
-// RevealCredential 返回凭据明文并写审计 credential.reveal（摘要不含明文）。
-// 解密失败返回 DECRYPTION_FAILED(500)。
-func (s *Service) RevealCredential(ctx context.Context, c model.Caller, id int64) (string, error) {
+// RevealCredential 返回凭据两个明文值并写审计 credential.reveal（摘要不含明文）。
+// 任一存在的密文解密失败都返回 DECRYPTION_FAILED(500)，不返回任何明文。
+func (s *Service) RevealCredential(ctx context.Context, c model.Caller, id int64) (string, string, error) {
 	start := time.Now()
 	okSummary := fmt.Sprintf("credential_id=%d plaintext_exposed=true", id)
 	failSummary := fmt.Sprintf("credential_id=%d plaintext_exposed=false", id)
 	if id <= 0 {
 		err := apperr.NotFound("资源不存在")
 		s.auditFailure(ctx, c, "credential.reveal", "credential", idStr(id), failSummary, start, err)
-		return "", err
+		return "", "", err
 	}
-	var plain string
+	var plain1, plain2 string
 	err := s.st.InTx(ctx, func(tx *sql.Tx) error {
 		row, err := s.st.GetCredentialByID(ctx, tx, id)
 		if err != nil {
@@ -718,17 +773,28 @@ func (s *Service) RevealCredential(ctx context.Context, c model.Caller, id int64
 		if row == nil {
 			return apperr.NotFound("资源不存在")
 		}
-		p, derr := s.cipher.Decrypt(row.ServiceID, row.ID, row.KeyVersion, row.Ciphertext, row.Nonce)
+		has1 := len(row.Value1Ciphertext) > 0
+		if has1 != (len(row.Value1Nonce) > 0) {
+			return apperr.New("DECRYPTION_FAILED", "凭据无法解密，主密钥可能不匹配", 500)
+		}
+		p2, derr := s.cipher.Decrypt(row.ServiceID, row.ID, row.KeyVersion, row.Value2Ciphertext, row.Value2Nonce)
 		if derr != nil {
 			return apperr.New("DECRYPTION_FAILED", "凭据无法解密，主密钥可能不匹配", 500)
 		}
-		plain = p
+		if has1 {
+			p1, derr := s.cipher.Decrypt(row.ServiceID, row.ID, row.KeyVersion, row.Value1Ciphertext, row.Value1Nonce)
+			if derr != nil {
+				return apperr.New("DECRYPTION_FAILED", "凭据无法解密，主密钥可能不匹配", 500)
+			}
+			plain1 = p1
+		}
+		plain2 = p2
 		return s.insertAdminAudit(ctx, tx, c, "credential.reveal", "credential", idStr(id), okSummary, start)
 	})
 	if err != nil {
 		ae := toAppErr(err)
 		s.auditFailure(ctx, c, "credential.reveal", "credential", idStr(id), failSummary, start, ae)
-		return "", ae
+		return "", "", ae
 	}
-	return plain, nil
+	return plain1, plain2, nil
 }

@@ -571,8 +571,9 @@ func TestMcpPlaintextToggle(t *testing.T) {
 	suffix := randSuffix()
 	svcName := "明文开关-QA-" + suffix
 	svc := createTestService(t, admin, svcName, map[string]any{"tags": []string{"明文测试"}})
+	secretID := "qa-id-mcp-" + randomHex(12)
 	secret := "qa-secret-mcp-" + randomHex(12)
-	cred := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "API Key", "secret": secret, "notes": "mcp 明文测试"})
+	cred := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "API Key", "secret": secretID, "secret2": secret, "notes": "mcp 明文测试"})
 	tok, plaintext, _ := admin.createToken("qa-toggle-agent-" + suffix)
 
 	cs := connectMCP(t, srv, plaintext, nil)
@@ -590,15 +591,15 @@ func TestMcpPlaintextToggle(t *testing.T) {
 		t.Fatalf("get_api 应返回 1 条凭据: %+v", out.Service.Credentials)
 	}
 	c0 := out.Service.Credentials[0]
-	if c0.ID != cred.ID || c0.Value != "" {
-		t.Fatalf("allow_cred_read=false 时不应返回凭据明文 value: %+v", c0)
+	if c0.ID != cred.ID || c0.Value != "" || c0.Value2 != "" {
+		t.Fatalf("allow_cred_read=false 时不应返回凭据明文: %+v", c0)
 	}
-	if c0.Masked != maskSecret(secret) {
-		t.Fatalf("allow_cred_read=false 时 masked 应为 %q，实际 %q", maskSecret(secret), c0.Masked)
+	if c0.Masked != maskSecret(secretID) || c0.Masked2 != maskSecret(secret) {
+		t.Fatalf("allow_cred_read=false 时脱敏值应为 %q / %q，实际 %+v", maskSecret(secretID), maskSecret(secret), c0)
 	}
 	// search_apis 无论如何不返回凭据信息
 	sRes := callTool(t, cs, "search_apis", map[string]any{"keyword": svcName})
-	assertNoSecrets(t, "search_apis 结果", toolResultText(sRes)+structuredJSON(t, sRes), secret)
+	assertNoSecrets(t, "search_apis 结果", toolResultText(sRes)+structuredJSON(t, sRes), secretID, secret)
 
 	// 2) PATCH 打开 allow_cred_read=true：返回明文
 	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": true}).expect(t, 200)
@@ -610,11 +611,11 @@ func TestMcpPlaintextToggle(t *testing.T) {
 		t.Fatalf("get_api 应返回 1 条凭据: %+v", out.Service.Credentials)
 	}
 	c1 := out.Service.Credentials[0]
-	if c1.Value != secret {
-		t.Fatalf("allow_cred_read=true 时 value 应为明文")
+	if c1.Value != secretID || c1.Value2 != secret {
+		t.Fatalf("allow_cred_read=true 时 value/value2 应为明文: %+v", c1)
 	}
-	if c1.Masked != maskSecret(secret) {
-		t.Fatalf("明文读取时 masked 仍应保持脱敏值")
+	if c1.Masked != maskSecret(secretID) || c1.Masked2 != maskSecret(secret) {
+		t.Fatalf("明文读取时 masked/masked2 仍应保持脱敏值: %+v", c1)
 	}
 	// 显式按 id 读取：structuredContent 中应包含明文 value（明文仅由允许读取的 Token 显式获取）
 	res := callTool(t, cs, "get_api", map[string]any{"id": svc.ID})
@@ -628,7 +629,7 @@ func TestMcpPlaintextToggle(t *testing.T) {
 	// 3) 再关闭：不再返回明文
 	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": false}).expect(t, 200)
 	out = getAPI()
-	if out.PlaintextExposed || out.Service.Credentials[0].Value != "" {
+	if out.PlaintextExposed || out.Service.Credentials[0].Value != "" || out.Service.Credentials[0].Value2 != "" {
 		t.Fatalf("关闭 allow_cred_read 后 get_api 不应再返回明文: %+v", out)
 	}
 
@@ -657,8 +658,8 @@ func TestMcpPlaintextToggle(t *testing.T) {
 	if actions["mcp.search_apis"] == 0 {
 		t.Fatalf("缺少 mcp.search_apis 审计，actions=%v", actions)
 	}
-	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secret)
-	assertNoSecrets(t, "服务日志", srv.LogText(), secret, plaintext)
+	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secretID, secret)
+	assertNoSecrets(t, "服务日志", srv.LogText(), secretID, secret, plaintext)
 }
 
 // TestMcpAddCredential 验证第 6 个 MCP 工具 add_credential：
@@ -669,6 +670,7 @@ func TestMcpAddCredential(t *testing.T) {
 	suffix := randSuffix()
 	svcName := "凭据登记-QA-" + suffix
 	svc := createTestService(t, admin, svcName, nil)
+	secretID := "qa-id-addcred-" + randomHex(12)
 	secret := "qa-secret-addcred-" + randomHex(12)
 	tok, plaintext, _ := admin.createToken("qa-addcred-agent-" + suffix)
 
@@ -679,7 +681,8 @@ func TestMcpAddCredential(t *testing.T) {
 		"service": svcName,
 		"name":    "Agent API Key",
 		"type":    "key",
-		"secret":  secret,
+		"secret":  secretID,
+		"secret2": secret,
 	})
 	if !res.IsError {
 		t.Fatalf("allow_cred_write 未开启时 add_credential 应返回 isError=true: %s", structuredJSON(t, res))
@@ -698,7 +701,8 @@ func TestMcpAddCredential(t *testing.T) {
 		"service": svcName,
 		"name":    "Agent API Key",
 		"type":    "key",
-		"secret":  secret,
+		"secret":  secretID,
+		"secret2": secret,
 		"notes":   "由 Agent 登记",
 	})
 	if res.IsError {
@@ -708,17 +712,17 @@ func TestMcpAddCredential(t *testing.T) {
 	if out.Credential.ID <= 0 || out.Credential.Name != "Agent API Key" || out.Credential.Type != "key" {
 		t.Fatalf("add_credential 返回凭据字段不符: %+v", out.Credential)
 	}
-	if out.Credential.Masked != maskSecret(secret) {
-		t.Fatalf("add_credential masked 应为 %q，实际 %q", maskSecret(secret), out.Credential.Masked)
+	if out.Credential.Masked != maskSecret(secretID) || out.Credential.Masked2 != maskSecret(secret) {
+		t.Fatalf("add_credential 脱敏值应为 %q / %q，实际 %+v", maskSecret(secretID), maskSecret(secret), out.Credential)
 	}
-	if out.Credential.Value != "" {
-		t.Fatalf("add_credential 响应不应包含凭据明文 value: %+v", out.Credential)
+	if out.Credential.Value != "" || out.Credential.Value2 != "" {
+		t.Fatalf("add_credential 响应不应包含凭据明文: %+v", out.Credential)
 	}
 	if out.Summary == "" {
 		t.Fatalf("add_credential 应返回非空 summary")
 	}
 	rawResp := toolResultText(res) + structuredJSON(t, res)
-	assertNoSecrets(t, "add_credential 响应", rawResp, secret)
+	assertNoSecrets(t, "add_credential 响应", rawResp, secretID, secret)
 	credID := out.Credential.ID
 
 	// 3) 服务详情：masked 正确、value 为空（管理端不返回明文）
@@ -730,11 +734,11 @@ func TestMcpAddCredential(t *testing.T) {
 	if got.ID != credID || got.Name != "Agent API Key" || got.Type != "key" || got.Notes != "由 Agent 登记" {
 		t.Fatalf("服务详情中的凭据字段不符: %+v", got)
 	}
-	if got.Masked != maskSecret(secret) {
-		t.Fatalf("服务详情 masked 应为 %q，实际 %q", maskSecret(secret), got.Masked)
+	if got.Masked != maskSecret(secretID) || got.Masked2 != maskSecret(secret) {
+		t.Fatalf("服务详情脱敏值应为 %q / %q，实际 %+v", maskSecret(secretID), maskSecret(secret), got)
 	}
-	if got.Value != "" {
-		t.Fatalf("服务详情不应返回凭据明文 value: %+v", got)
+	if got.Value != "" || got.Value2 != "" {
+		t.Fatalf("服务详情不应返回凭据明文: %+v", got)
 	}
 
 	// 4) 审计：存在 mcp.add_credential 记录，且审计全文不含明文 secret
@@ -752,16 +756,16 @@ func TestMcpAddCredential(t *testing.T) {
 		}
 		if l.Status == "ok" {
 			sawOK = true
-			if !strings.Contains(l.Summary, `"secret":"***"`) {
-				t.Fatalf("mcp.add_credential 审计摘要中 secret 应脱敏为 ***，实际 %q", l.Summary)
+			if !strings.Contains(l.Summary, `"secret":"***"`) || !strings.Contains(l.Summary, `"secret2":"***"`) {
+				t.Fatalf("mcp.add_credential 审计摘要中两个值都应脱敏为 ***，实际 %q", l.Summary)
 			}
 		}
 	}
 	if !sawOK {
 		t.Fatalf("缺少 mcp.add_credential 成功审计: %+v", logs)
 	}
-	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secret)
-	assertNoSecrets(t, "服务日志", srv.LogText(), secret, plaintext)
+	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secretID, secret)
+	assertNoSecrets(t, "服务日志", srv.LogText(), secretID, secret, plaintext)
 
 	// 5) allow_cred_read=1 时 get_api 返回该凭据明文；关闭后不再返回明文
 	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": true}).expect(t, 200)
@@ -769,23 +773,23 @@ func TestMcpAddCredential(t *testing.T) {
 	if !getOut.PlaintextExposed || len(getOut.Service.Credentials) != 1 {
 		t.Fatalf("allow_cred_read=true 时 get_api 应返回 1 条凭据明文: %+v", getOut)
 	}
-	if getOut.Service.Credentials[0].Value != secret {
-		t.Fatalf("allow_cred_read=true 时凭据 value 应为明文")
+	if getOut.Service.Credentials[0].Value != secretID || getOut.Service.Credentials[0].Value2 != secret {
+		t.Fatalf("allow_cred_read=true 时凭据 value/value2 应为明文")
 	}
-	if getOut.Service.Credentials[0].Masked != maskSecret(secret) {
-		t.Fatalf("明文读取时 masked 仍应保持脱敏值")
+	if getOut.Service.Credentials[0].Masked != maskSecret(secretID) || getOut.Service.Credentials[0].Masked2 != maskSecret(secret) {
+		t.Fatalf("明文读取时 masked/masked2 仍应保持脱敏值")
 	}
 	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": false}).expect(t, 200)
 	getOut = decodeStructured[mcpGetAPIOut](t, callTool(t, cs, "get_api", map[string]any{"name": svcName}))
-	if getOut.PlaintextExposed || getOut.Service.Credentials[0].Value != "" {
+	if getOut.PlaintextExposed || getOut.Service.Credentials[0].Value != "" || getOut.Service.Credentials[0].Value2 != "" {
 		t.Fatalf("关闭 allow_cred_read 后 get_api 不应再返回明文: %+v", getOut)
 	}
 
-	// 6) 非法入参：非法 type / 空 secret / 不存在的服务 → 均 isError=true 且不产生数据
+	// 6) 非法入参：非法 type / 空 secret2 / 不存在的服务 → 均 isError=true 且不产生数据
 	badCalls := []map[string]any{
-		{"service": svcName, "name": "非法类型", "type": "invalid-type", "secret": "x"},
-		{"service": svcName, "name": "空明文", "type": "key", "secret": ""},
-		{"service": "不存在的服务-" + suffix, "name": "x", "type": "key", "secret": "x"},
+		{"service": svcName, "name": "非法类型", "type": "invalid-type", "secret2": "s"},
+		{"service": svcName, "name": "空第二值", "type": "key", "secret2": ""},
+		{"service": "不存在的服务-" + suffix, "name": "x", "type": "key", "secret2": "s"},
 	}
 	for _, args := range badCalls {
 		badRes := callTool(t, cs, "add_credential", args)
@@ -800,7 +804,7 @@ func TestMcpAddCredential(t *testing.T) {
 	if len(detail.Credentials) != 1 {
 		t.Fatalf("非法入参不应产生新凭据，实际 %d 条", len(detail.Credentials))
 	}
-	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secret)
+	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secretID, secret)
 }
 
 // TestMcpAuthAndOrigin 验证 MCP 401（缺失/格式错误/无效/吊销）、Origin 拒绝、GET 405 与 mcp.auth 审计。

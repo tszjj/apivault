@@ -33,7 +33,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	}
 	future := e1.clock.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
 	const secret = "export-secret-plaintext-12345"
-	if _, err := e1.svc.CreateCredential(ctx, admin, s1.ID, CredentialInput{Type: "bearer", Name: "token", Secret: secret, ExpiresAt: strPtr(future), Notes: "cn"}); err != nil {
+	if _, err := e1.svc.CreateCredential(ctx, admin, s1.ID, CredentialInput{Type: "bearer", Name: "token", Secret2: secret, ExpiresAt: strPtr(future), Notes: "cn"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e1.svc.UpdateSettings(ctx, admin, 30); err != nil {
@@ -48,7 +48,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Export: %v", err)
 	}
-	if exp1.SchemaVersion != 1 || exp1.AppVersion != "test-1.0" || exp1.ExportedAt != "2026-12-20T10:00:00Z" {
+	if exp1.SchemaVersion != 2 || exp1.AppVersion != "test-1.0" || exp1.ExportedAt != "2026-12-20T10:00:00Z" {
 		t.Fatalf("导出元数据异常: %+v", exp1)
 	}
 	if len(exp1.Services) != 2 || exp1.Settings.ExpiryWarnDays != 30 {
@@ -76,7 +76,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("应导出凭据: %+v", exp2.Services[0].Credentials)
 	}
 	ec := exp2.Services[0].Credentials[0]
-	if ec.Type != "bearer" || ec.Name != "token" || ec.KeyVersion != 1 || ec.Ciphertext == "" || ec.Nonce == "" || ec.ExpiresAt == nil || *ec.ExpiresAt != future || ec.Notes != "cn" {
+	if ec.Type != "bearer" || ec.Name != "token" || ec.KeyVersion != 1 || ec.Ciphertext != "" || ec.Nonce != "" || ec.Ciphertext2 == "" || ec.Nonce2 == "" || ec.ExpiresAt == nil || *ec.ExpiresAt != future || ec.Notes != "cn" {
 		t.Fatalf("导出凭据字段异常: %+v", ec)
 	}
 	raw, _ := json.Marshal(exp2)
@@ -116,11 +116,11 @@ func TestExportImportRoundTrip(t *testing.T) {
 	if len(alpha.Credentials) != 1 || len(alpha.Endpoints) != 1 || len(alpha.Tags) != 2 {
 		t.Fatalf("导入后资产不完整: %+v", alpha)
 	}
-	if alpha.Credentials[0].Masked == "****" || alpha.Credentials[0].Masked == "" {
+	if alpha.Credentials[0].Masked != "" || alpha.Credentials[0].Masked2 == "****" || alpha.Credentials[0].Masked2 == "" {
 		t.Fatalf("同主密钥导入后应可脱敏显示: %+v", alpha.Credentials[0])
 	}
-	plain, err := e2.svc.RevealCredential(ctx, admin, alpha.Credentials[0].ID)
-	if err != nil || plain != secret {
+	plain1, plain, err := e2.svc.RevealCredential(ctx, admin, alpha.Credentials[0].ID)
+	if err != nil || plain1 != "" || plain != secret {
 		t.Fatalf("导入后同主密钥应可解密: %q err=%v", plain, err)
 	}
 	settings, err := e2.svc.GetSettings(ctx)
@@ -149,52 +149,52 @@ func TestExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("不同主密钥导入应成功: %v", err)
 	}
 	alpha3, _, err := e3.svc.McpGetAPI(ctx, mcpCaller("auditor", false), nil, "Alpha")
-	if err != nil || len(alpha3.Credentials) != 1 || alpha3.Credentials[0].Masked != "****" {
+	if err != nil || len(alpha3.Credentials) != 1 || alpha3.Credentials[0].Masked2 != "****" {
 		t.Fatalf("不同主密钥应脱敏为 ****: %+v err=%v", alpha3, err)
 	}
-	_, err = e3.svc.RevealCredential(ctx, admin, alpha3.Credentials[0].ID)
+	_, _, err = e3.svc.RevealCredential(ctx, admin, alpha3.Credentials[0].ID)
 	wantAppErr(t, err, 500, "DECRYPTION_FAILED")
 
 	// 非法导入：版本错误 → Validation，原数据保持不变
 	badVersion := *exp2
-	badVersion.SchemaVersion = 2
+	badVersion.SchemaVersion = 1
 	_, err = e2.svc.Import(ctx, admin, &badVersion)
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 	if _, total, _ := e2.svc.ListServices(ctx, admin, "", "", 1, 20); total != 2 {
 		t.Fatalf("失败导入不应清空数据: total=%d", total)
 	}
 	// 重复服务名
-	dup := &model.ExportData{SchemaVersion: 1, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{Name: "Same"}, {Name: " same "}}}
+	dup := &model.ExportData{SchemaVersion: 2, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{Name: "Same"}, {Name: " same "}}}
 	_, err = e2.svc.Import(ctx, admin, dup)
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 	// 重复端点
-	dupEp := &model.ExportData{SchemaVersion: 1, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{
+	dupEp := &model.ExportData{SchemaVersion: 2, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{
 		Name:      "DupEp",
 		Endpoints: []model.ExportEndpoint{{Name: "a", Method: "GET", URL: "/x"}, {Name: "b", Method: "get", URL: " /x "}},
 	}}}
 	_, err = e2.svc.Import(ctx, admin, dupEp)
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
-	// 凭据 nonce 长度错误
-	badCred := &model.ExportData{SchemaVersion: 1, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{
+	// 凭据第二值 nonce 长度错误
+	badCred := &model.ExportData{SchemaVersion: 2, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{
 		Name: "OnlyOne",
 		Credentials: []model.ExportCredential{{
 			Type: "key", Name: "k",
-			Ciphertext: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
-			Nonce:      base64.StdEncoding.EncodeToString([]byte("short")),
-			KeyVersion: 1,
+			Ciphertext2: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+			Nonce2:      base64.StdEncoding.EncodeToString([]byte("short")),
+			KeyVersion:  1,
 		}},
 	}}}
 	_, err = e2.svc.Import(ctx, admin, badCred)
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 	// 凭据密文非 base64
-	badB64 := &model.ExportData{SchemaVersion: 1, Services: []model.ExportService{{
+	badB64 := &model.ExportData{SchemaVersion: 2, Services: []model.ExportService{{
 		Name:        "BadB64",
-		Credentials: []model.ExportCredential{{Type: "key", Name: "k", Ciphertext: "!!!not-base64!!!", Nonce: base64.StdEncoding.EncodeToString(make([]byte, 12)), KeyVersion: 1}},
+		Credentials: []model.ExportCredential{{Type: "key", Name: "k", Ciphertext2: "!!!not-base64!!!", Nonce2: base64.StdEncoding.EncodeToString(make([]byte, 12)), KeyVersion: 1}},
 	}}}
 	_, err = e2.svc.Import(ctx, admin, badB64)
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 	// 服务字段非法
-	badSvc := &model.ExportData{SchemaVersion: 1, Services: []model.ExportService{{Name: "Bad", Website: "ftp://x"}}}
+	badSvc := &model.ExportData{SchemaVersion: 2, Services: []model.ExportService{{Name: "Bad", Website: "ftp://x"}}}
 	_, err = e2.svc.Import(ctx, admin, badSvc)
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 	// 以上失败后原数据保持不变
@@ -209,7 +209,7 @@ func TestExportImportRoundTrip(t *testing.T) {
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 
 	// 合法空导入：清空全部服务并更新设置
-	empty := &model.ExportData{SchemaVersion: 1, Settings: model.ExportSettings{ExpiryWarnDays: 10}, Services: []model.ExportService{}}
+	empty := &model.ExportData{SchemaVersion: 2, Settings: model.ExportSettings{ExpiryWarnDays: 10}, Services: []model.ExportService{}}
 	res, err = e2.svc.Import(ctx, admin, empty)
 	if err != nil || res.Services != 0 || res.Endpoints != 0 || res.Credentials != 0 {
 		t.Fatalf("空导入: %+v err=%v", res, err)
@@ -223,13 +223,13 @@ func TestExportImportRoundTrip(t *testing.T) {
 
 	// 导入历史过期凭据（expires_at 早于当前时间）允许，且标记 Expiring
 	expired := e1.clock.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
-	pastData := &model.ExportData{SchemaVersion: 1, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{
+	pastData := &model.ExportData{SchemaVersion: 2, Settings: model.ExportSettings{ExpiryWarnDays: 14}, Services: []model.ExportService{{
 		Name: "Past",
 		Credentials: []model.ExportCredential{{
 			Type: "key", Name: "old",
-			Ciphertext: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
-			Nonce:      base64.StdEncoding.EncodeToString(make([]byte, 12)),
-			KeyVersion: 1, ExpiresAt: &expired,
+			Ciphertext2: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+			Nonce2:      base64.StdEncoding.EncodeToString(make([]byte, 12)),
+			KeyVersion:  1, ExpiresAt: &expired,
 		}},
 	}}}
 	res, err = e2.svc.Import(ctx, admin, pastData)
@@ -255,7 +255,7 @@ func TestAuditFilteringAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings: %v", err)
 	}
-	if st.ExpiryWarnDays != 14 || st.DBPath != e.dbPath || st.SchemaVersion != 1 || st.AppVersion != "test-1.0" {
+	if st.ExpiryWarnDays != 14 || st.DBPath != e.dbPath || st.SchemaVersion != 2 || st.AppVersion != "test-1.0" {
 		t.Fatalf("默认设置异常: %+v", st)
 	}
 	_, err = e.svc.UpdateSettings(ctx, admin, 0)
@@ -273,7 +273,7 @@ func TestAuditFilteringAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := e.clock.Now().Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := e.svc.CreateCredential(ctx, admin, s.ID, CredentialInput{Type: "key", Name: "k", Secret: "secret-123456789", ExpiresAt: strPtr(exp)}); err != nil {
+	if _, err := e.svc.CreateCredential(ctx, admin, s.ID, CredentialInput{Type: "key", Name: "k", Secret: "id-123456789", Secret2: "secret-123456789", ExpiresAt: strPtr(exp)}); err != nil {
 		t.Fatal(err)
 	}
 	if detail, _ := e.svc.GetService(ctx, admin, s.ID); detail == nil || !detail.Expiring {

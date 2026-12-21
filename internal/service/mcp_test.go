@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"apivault/internal/crypto"
 	"apivault/internal/model"
 )
 
@@ -70,8 +71,9 @@ func TestMcpToolsIdempotencyAuditAndPlaintextSwitch(t *testing.T) {
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 
 	// 管理员添加凭据
+	const first = "id-mcp-ABCDEFGH"
 	const secret = "sk-mcp-plaintext-secret-987654321"
-	cred, err := e.svc.CreateCredential(ctx, admin, svc.ID, CredentialInput{Type: "key", Name: "api key", Secret: secret})
+	cred, err := e.svc.CreateCredential(ctx, admin, svc.ID, CredentialInput{Type: "key", Name: "api key", Secret: first, Secret2: secret})
 	if err != nil {
 		t.Fatalf("CreateCredential: %v", err)
 	}
@@ -106,7 +108,7 @@ func TestMcpToolsIdempotencyAuditAndPlaintextSwitch(t *testing.T) {
 	if err != nil || exposed1 {
 		t.Fatalf("get_api 无权限: exposed=%v err=%v", exposed1, err)
 	}
-	if len(d1.Credentials) != 1 || d1.Credentials[0].Masked != "sk-****4321" || d1.Credentials[0].Value != "" || len(d1.Endpoints) != 2 {
+	if len(d1.Credentials) != 1 || d1.Credentials[0].Masked != crypto.MaskSecret(first) || d1.Credentials[0].Masked2 != crypto.MaskSecret(secret) || d1.Credentials[0].Value != "" || d1.Credentials[0].Value2 != "" || len(d1.Endpoints) != 2 {
 		t.Fatalf("get_api 脱敏异常: %+v", d1)
 	}
 	if e.countAudit("mcp.get_api", "ok") != beforeNoRead+1 {
@@ -118,7 +120,7 @@ func TestMcpToolsIdempotencyAuditAndPlaintextSwitch(t *testing.T) {
 	if err != nil || !exposed2 {
 		t.Fatalf("get_api 有权限: exposed=%v err=%v", exposed2, err)
 	}
-	if len(d2.Credentials) != 1 || d2.Credentials[0].Value != secret || d2.Credentials[0].Masked != "sk-****4321" {
+	if len(d2.Credentials) != 1 || d2.Credentials[0].Value != first || d2.Credentials[0].Value2 != secret || d2.Credentials[0].Masked != crypto.MaskSecret(first) || d2.Credentials[0].Masked2 != crypto.MaskSecret(secret) {
 		t.Fatalf("get_api 明文异常: %+v", d2.Credentials)
 	}
 	latest, _, _ := e.svc.ListAudit(ctx, admin, model.AuditFilter{Action: "mcp.get_api", PageSize: 1})
@@ -128,7 +130,7 @@ func TestMcpToolsIdempotencyAuditAndPlaintextSwitch(t *testing.T) {
 	if !strings.Contains(latest[0].Summary, "credential_plaintext_read=true") {
 		t.Fatalf("明文读取审计缺少标记: %q", latest[0].Summary)
 	}
-	if strings.Contains(latest[0].Summary, secret) {
+	if strings.Contains(latest[0].Summary, secret) || strings.Contains(latest[0].Summary, first) {
 		t.Fatal("审计摘要泄露凭据明文")
 	}
 
@@ -176,7 +178,7 @@ func TestMcpToolsIdempotencyAuditAndPlaintextSwitch(t *testing.T) {
 	}
 	for _, l := range e.auditRows() {
 		raw, _ := json.Marshal(l)
-		if strings.Contains(string(raw), secret) {
+		if strings.Contains(string(raw), secret) || strings.Contains(string(raw), first) {
 			t.Fatalf("审计泄露凭据明文: %s", raw)
 		}
 		if l.SourceType == "mcp" && l.RequestID == "" {

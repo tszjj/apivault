@@ -132,7 +132,8 @@ func validateEndpointInput(in EndpointInput) (EndpointInput, error) {
 }
 
 // validateCredentialInput 校验并规范化凭据输入。
-// creating=true 时 secret 必填；更新时 secret 为空表示保留原密文。
+// Secret 为第一值（SecretId / 用户名），Secret2 为第二值（API Key / 密码 / Token，创建时必填）。
+// 第一值对所有类型均可选，不做非空校验，也不禁止 bearer 提交；更新时某个值为空表示保留原密文。
 // expires_at 仅做格式与 UTC 规范化校验，"须晚于当前时间" 由调用方结合创建/更新场景判断。
 func validateCredentialInput(in CredentialInput, creating bool) (CredentialInput, error) {
 	out := CredentialInput{}
@@ -146,13 +147,20 @@ func validateCredentialInput(in CredentialInput, creating bool) (CredentialInput
 	if n := utf8.RuneCountInString(out.Name); n < 1 || n > maxNameRunes {
 		return out, apperr.Validation("凭据名称长度必须在 1-100 个字符之间")
 	}
-	if creating && len(in.Secret) == 0 {
-		return out, apperr.Validation("凭据明文不能为空")
-	}
 	if len(in.Secret) > maxSecretBytes {
-		return out, apperr.Validation("凭据明文长度不能超过 8 KiB")
+		return out, apperr.Validation("第一个值长度不能超过 8 KiB")
+	}
+	if len(in.Secret2) > maxSecretBytes {
+		return out, apperr.Validation("第二个值长度不能超过 8 KiB")
+	}
+	if len(in.Secret)+len(in.Secret2) > 2*maxSecretBytes {
+		return out, apperr.Validation("两个凭据值合计长度不能超过 16 KiB")
+	}
+	if creating && len(in.Secret2) == 0 {
+		return out, apperr.Validation("第二个值不能为空")
 	}
 	out.Secret = in.Secret
+	out.Secret2 = in.Secret2
 	if in.ExpiresAt != nil {
 		v := strings.TrimSpace(*in.ExpiresAt)
 		if v != "" {
@@ -169,6 +177,15 @@ func validateCredentialInput(in CredentialInput, creating bool) (CredentialInput
 		return out, apperr.Validation("备注长度不能超过 4000 个字符")
 	}
 	return out, nil
+}
+
+// validateCredentialUpdateSecrets 校验更新时的双值语义。
+// 第一值对所有类型均可选；类型切换时须重新提交第二值，避免第二值语义错配。
+func validateCredentialUpdateSecrets(norm CredentialInput, oldType string) error {
+	if norm.Type != oldType && len(norm.Secret2) == 0 {
+		return apperr.Validation("修改凭据类型时必须重新提交第二值")
+	}
+	return nil
 }
 
 // expiresAfter 判断到期时间（UTC RFC3339）是否晚于 now；nil 视为合法。

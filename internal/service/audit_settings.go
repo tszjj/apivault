@@ -205,13 +205,15 @@ func (s *Service) Export(ctx context.Context, c model.Caller, includeCredentials
 				es.Credentials = make([]model.ExportCredential, 0, len(creds))
 				for _, cr := range creds {
 					es.Credentials = append(es.Credentials, model.ExportCredential{
-						Type:       cr.Type,
-						Name:       cr.Name,
-						Ciphertext: base64.StdEncoding.EncodeToString(cr.Ciphertext),
-						Nonce:      base64.StdEncoding.EncodeToString(cr.Nonce),
-						KeyVersion: cr.KeyVersion,
-						ExpiresAt:  cr.ExpiresAt,
-						Notes:      cr.Notes,
+						Type:        cr.Type,
+						Name:        cr.Name,
+						Ciphertext:  base64.StdEncoding.EncodeToString(cr.Value1Ciphertext),
+						Nonce:       base64.StdEncoding.EncodeToString(cr.Value1Nonce),
+						Ciphertext2: base64.StdEncoding.EncodeToString(cr.Value2Ciphertext),
+						Nonce2:      base64.StdEncoding.EncodeToString(cr.Value2Nonce),
+						KeyVersion:  cr.KeyVersion,
+						ExpiresAt:   cr.ExpiresAt,
+						Notes:       cr.Notes,
 					})
 				}
 			}
@@ -322,13 +324,24 @@ func (s *Service) Import(ctx context.Context, c model.Caller, data *model.Export
 				epCount++
 			}
 			for _, cr := range svc.Credentials {
-				ct, err := decodeB64(cr.Ciphertext)
+				ct1, has1, err := decodeB64Optional(cr.Ciphertext)
 				if err != nil {
-					return apperr.Validation("凭据密文不是合法的 base64")
+					return apperr.Validation("凭据第一值密文不是合法的 base64")
 				}
-				nonce, err := decodeB64(cr.Nonce)
+				nonce1, has1Nonce, err := decodeB64Optional(cr.Nonce)
 				if err != nil {
-					return apperr.Validation("凭据 nonce 不是合法的 base64")
+					return apperr.Validation("凭据第一值 nonce 不是合法的 base64")
+				}
+				if has1 != has1Nonce {
+					return apperr.Validation("凭据第一值密文与 nonce 必须同时存在")
+				}
+				ct2, err := decodeB64(cr.Ciphertext2)
+				if err != nil {
+					return apperr.Validation("凭据第二值密文不是合法的 base64")
+				}
+				nonce2, err := decodeB64(cr.Nonce2)
+				if err != nil {
+					return apperr.Validation("凭据第二值 nonce 不是合法的 base64")
 				}
 				exp, err := normalizeImportExpiresAt(cr.ExpiresAt)
 				if err != nil {
@@ -339,16 +352,18 @@ func (s *Service) Import(ctx context.Context, c model.Caller, data *model.Export
 					kv = 1
 				}
 				row := &store.CredentialRow{
-					ServiceID:  sid,
-					Type:       strings.ToLower(strings.TrimSpace(cr.Type)),
-					Name:       strings.TrimSpace(cr.Name),
-					Ciphertext: ct,
-					Nonce:      nonce,
-					KeyVersion: kv,
-					ExpiresAt:  exp,
-					Notes:      strings.TrimSpace(cr.Notes),
-					CreatedAt:  nowStr,
-					UpdatedAt:  nowStr,
+					ServiceID:        sid,
+					Type:             strings.ToLower(strings.TrimSpace(cr.Type)),
+					Name:             strings.TrimSpace(cr.Name),
+					Value1Ciphertext: ct1,
+					Value1Nonce:      nonce1,
+					Value2Ciphertext: ct2,
+					Value2Nonce:      nonce2,
+					KeyVersion:       kv,
+					ExpiresAt:        exp,
+					Notes:            strings.TrimSpace(cr.Notes),
+					CreatedAt:        nowStr,
+					UpdatedAt:        nowStr,
 				}
 				if _, err := s.st.InsertCredential(ctx, tx, row); err != nil {
 					return err
@@ -377,7 +392,7 @@ func (s *Service) Import(ctx context.Context, c model.Caller, data *model.Export
 // validateImportData 在写库前校验整批导入数据，任一条目非法返回 Validation。
 func validateImportData(data *model.ExportData) error {
 	if data.SchemaVersion != exportSchemaVersion {
-		return apperr.Validation("不支持的导出数据版本，仅支持 schemaVersion=1")
+		return apperr.Validation("不支持的导出数据版本，仅支持 schemaVersion=2")
 	}
 	if data.Settings.ExpiryWarnDays != 0 && (data.Settings.ExpiryWarnDays < 1 || data.Settings.ExpiryWarnDays > 365) {
 		return apperr.Validation("到期提醒天数必须在 1-365 之间")
@@ -424,13 +439,24 @@ func validateImportData(data *model.ExportData) error {
 			if utf8.RuneCountInString(strings.TrimSpace(cr.Notes)) > maxNotesRunes {
 				return apperr.Validation(cprefix + "备注长度不能超过 4000 个字符")
 			}
-			ct, err := decodeB64(cr.Ciphertext)
-			if err != nil || len(ct) < 16 {
-				return apperr.Validation(cprefix + "密文无效")
+			ct1, has1, err := decodeB64Optional(cr.Ciphertext)
+			if err != nil || (has1 && len(ct1) < 16) {
+				return apperr.Validation(cprefix + "第一值密文无效")
 			}
-			nonce, err := decodeB64(cr.Nonce)
-			if err != nil || len(nonce) != crypto.NonceSize {
-				return apperr.Validation(cprefix + "nonce 无效")
+			nonce1, has1Nonce, err := decodeB64Optional(cr.Nonce)
+			if err != nil || (has1Nonce && len(nonce1) != crypto.NonceSize) {
+				return apperr.Validation(cprefix + "第一值 nonce 无效")
+			}
+			if has1 != has1Nonce {
+				return apperr.Validation(cprefix + "第一值密文与 nonce 必须同时存在")
+			}
+			ct2, err := decodeB64(cr.Ciphertext2)
+			if err != nil || len(ct2) < 16 {
+				return apperr.Validation(cprefix + "第二值密文无效")
+			}
+			nonce2, err := decodeB64(cr.Nonce2)
+			if err != nil || len(nonce2) != crypto.NonceSize {
+				return apperr.Validation(cprefix + "第二值 nonce 无效")
 			}
 			if cr.KeyVersion < 0 || cr.KeyVersion > 255 {
 				return apperr.Validation(cprefix + "keyVersion 无效")
@@ -448,6 +474,18 @@ func appErrMessage(err error) string {
 		return ae.Message
 	}
 	return "校验失败"
+}
+
+// decodeB64Optional 解码可选 base64 字段；空字符串返回 (nil, false, nil)。
+func decodeB64Optional(s string) ([]byte, bool, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, false, nil
+	}
+	b, err := decodeB64(s)
+	if err != nil {
+		return nil, true, err
+	}
+	return b, true, nil
 }
 
 func decodeB64(s string) ([]byte, error) {

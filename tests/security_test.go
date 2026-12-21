@@ -31,22 +31,24 @@ func TestNoPlaintextLeakEverywhere(t *testing.T) {
 	svcName := "泄露扫描-QA-" + suffix
 	svc := createTestService(t, admin, svcName, map[string]any{"notes": "用于扫描日志/审计/导出"})
 
-	// 足够独特的随机凭据明文
+	// 足够独特的随机凭据明文（id* 为第一值，secret* 为第二值）
+	idKey := "qa-id-key-" + randomHex(16)
 	secretKey := "qa-secret-key-" + randomHex(16)
+	idBasic := "qa-id-basic-" + randomHex(16)
 	secretBearer := "qa-secret-bearer-" + randomHex(16)
 	secretBasic := "qa-secret-basic-" + randomHex(16) + "!@#$%^&*()"
 	secretUpdated := "qa-secret-updated-" + randomHex(16)
-	plainSecrets := []string{secretKey, secretBearer, secretBasic, secretUpdated}
+	plainSecrets := []string{idKey, secretKey, idBasic, secretBearer, secretBasic, secretUpdated}
 
-	credKey := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "Key 凭据", "secret": secretKey, "notes": "k"})
-	credBearer := admin.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "Bearer 凭据", "secret": secretBearer})
-	credBasic := admin.createCredential(svc.ID, map[string]any{"type": "basic", "name": "Basic 凭据", "secret": secretBasic, "notes": "b"})
+	credKey := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "Key 凭据", "secret": idKey, "secret2": secretKey, "notes": "k"})
+	credBearer := admin.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "Bearer 凭据", "secret2": secretBearer})
+	credBasic := admin.createCredential(svc.ID, map[string]any{"type": "basic", "name": "Basic 凭据", "secret": idBasic, "secret2": secretBasic, "notes": "b"})
 
 	// 管理端 reveal（明文只应出现在该响应体中）
 	admin.revealCredential(credKey.ID).expect(t, 200)
 	// 更新凭据明文后再 reveal
 	admin.put(fmt.Sprintf("/api/v1/credentials/%d", credBearer.ID), map[string]any{
-		"type": "bearer", "name": "Bearer 凭据", "secret": secretUpdated, "notes": "",
+		"type": "bearer", "name": "Bearer 凭据", "secret2": secretUpdated, "notes": "",
 	}).expect(t, 200)
 	admin.revealCredential(credBearer.ID).expect(t, 200)
 
@@ -62,15 +64,15 @@ func TestNoPlaintextLeakEverywhere(t *testing.T) {
 	for _, c := range out.Service.Credentials {
 		switch c.ID {
 		case credKey.ID:
-			if c.Value == secretKey {
+			if c.Value == idKey && c.Value2 == secretKey {
 				matched++
 			}
 		case credBasic.ID:
-			if c.Value == secretBasic {
+			if c.Value == idBasic && c.Value2 == secretBasic {
 				matched++
 			}
 		case credBearer.ID:
-			if c.Value == secretUpdated {
+			if c.Value2 == secretUpdated {
 				matched++
 			}
 		}
@@ -83,16 +85,16 @@ func TestNoPlaintextLeakEverywhere(t *testing.T) {
 	assertNoSecrets(t, "search_apis 结果", toolResultText(sRes)+structuredJSON(t, sRes), secretKey, secretBearer, secretBasic, secretUpdated, tokenPlain, testAdminPassword, srv.MasterKey)
 
 	// 错误响应中即使请求体带明文也不得回显
-	errResp1 := admin.post(fmt.Sprintf("/api/v1/services/%d/credentials", svc.ID), map[string]any{"type": "oauth", "name": "坏类型", "secret": secretKey})
+	errResp1 := admin.post(fmt.Sprintf("/api/v1/services/%d/credentials", svc.ID), map[string]any{"type": "oauth", "name": "坏类型", "secret": idKey, "secret2": secretKey})
 	expectError(t, errResp1, 400, "VALIDATION_ERROR")
 	assertNoSecrets(t, "错误响应（非法 type）", errResp1.text(), secretKey)
 
 	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
-	errResp2 := admin.post(fmt.Sprintf("/api/v1/services/%d/credentials", svc.ID), map[string]any{"type": "key", "name": "已过期", "secret": secretBearer, "expires_at": past})
+	errResp2 := admin.post(fmt.Sprintf("/api/v1/services/%d/credentials", svc.ID), map[string]any{"type": "key", "name": "已过期", "secret": idKey, "secret2": secretBearer, "expires_at": past})
 	expectError(t, errResp2, 400, "VALIDATION_ERROR")
 	assertNoSecrets(t, "错误响应（过期 expires_at）", errResp2.text(), secretBearer)
 
-	errResp3 := admin.post(fmt.Sprintf("/api/v1/services/%d/credentials", svc.ID), map[string]any{"type": "key", "name": "未知字段", "secret": secretBasic, "extra_field": 1})
+	errResp3 := admin.post(fmt.Sprintf("/api/v1/services/%d/credentials", svc.ID), map[string]any{"type": "key", "name": "未知字段", "secret": idKey, "secret2": secretBasic, "extra_field": 1})
 	expectError(t, errResp3, 400, "VALIDATION_ERROR")
 	assertNoSecrets(t, "错误响应（未知字段）", errResp3.text(), secretBasic)
 
@@ -171,7 +173,7 @@ func tamperBlob(t *testing.T, db *sql.DB, table, column string, id int64) {
 	}
 }
 
-// TestTamperedCiphertext 篡改数据库中的密文/nonce 后：reveal 返回错误不崩溃，详情与 MCP 降级为 ****。
+// TestTamperedCiphertext 篡改数据库中任一密文/nonce 后：reveal 返回错误不崩溃，详情与 MCP 降级为 ****。
 func TestTamperedCiphertext(t *testing.T) {
 	srv := startServer(t, serverOpts{
 		InitialAdminPassword: testAdminPassword,
@@ -183,21 +185,24 @@ func TestTamperedCiphertext(t *testing.T) {
 	suffix := randSuffix()
 	svcName := "篡改测试-QA-" + suffix
 	svc := createTestService(t, admin, svcName, nil)
+	id1 := "qa-id-tamper1-" + randomHex(12)
 	secret1 := "qa-secret-tamper1-" + randomHex(12)
 	secret2 := "qa-secret-tamper2-" + randomHex(12)
-	cred1 := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "密文被篡改", "secret": secret1})
-	cred2 := admin.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "nonce 被篡改", "secret": secret2})
+	secret3 := "qa-secret-tamper3-" + randomHex(12)
+	cred1 := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "第二值密文被篡改", "secret": id1, "secret2": secret1})
+	cred2 := admin.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "第二值 nonce 被篡改", "secret2": secret2})
+	cred3 := admin.createCredential(svc.ID, map[string]any{"type": "key", "name": "第一值密文被篡改", "secret": "qa-id-tamper3", "secret2": secret3})
 
 	// 篡改前可正常 reveal
 	r := admin.revealCredential(cred1.ID)
 	r.expect(t, 200)
 	var rv okResp
 	r.decode(t, &rv)
-	if rv.Value != secret1 {
-		t.Fatalf("篡改前 reveal 应返回原明文")
+	if rv.Value != id1 || rv.Value2 != secret1 {
+		t.Fatalf("篡改前 reveal 应返回两个原明文")
 	}
 
-	// 直接打开数据库篡改密文 / nonce
+	// 直接打开数据库篡改密文 / nonce（同时覆盖第一值与第二值）
 	db, err := sql.Open("sqlite", srv.DBPath)
 	if err != nil {
 		t.Fatalf("打开 SQLite 文件失败: %v", err)
@@ -207,48 +212,53 @@ func TestTamperedCiphertext(t *testing.T) {
 	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
 		t.Fatalf("设置 busy_timeout 失败: %v", err)
 	}
-	tamperBlob(t, db, "credentials", "ciphertext", cred1.ID)
-	tamperBlob(t, db, "credentials", "nonce", cred2.ID)
+	tamperBlob(t, db, "credentials", "value2_ciphertext", cred1.ID)
+	tamperBlob(t, db, "credentials", "value2_nonce", cred2.ID)
+	tamperBlob(t, db, "credentials", "value1_ciphertext", cred3.ID)
 
 	// reveal：500 DECRYPTION_FAILED，不崩溃、不泄露细节/明文
 	for _, tc := range []struct {
-		label  string
-		id     int64
-		secret string
+		label   string
+		id      int64
+		secrets []string
 	}{
-		{"密文篡改", cred1.ID, secret1},
-		{"nonce 篡改", cred2.ID, secret2},
+		{"第二值密文篡改", cred1.ID, []string{id1, secret1}},
+		{"第二值 nonce 篡改", cred2.ID, []string{secret2}},
+		{"第一值密文篡改", cred3.ID, []string{secret3}},
 	} {
 		r := admin.revealCredential(tc.id)
 		expectError(t, r, 500, "DECRYPTION_FAILED")
-		assertNoSecrets(t, tc.label+" reveal 响应", r.text(), tc.secret)
+		assertNoSecrets(t, tc.label+" reveal 响应", r.text(), tc.secrets...)
 		low := strings.ToLower(r.text())
 		if strings.Contains(low, "ciphertext") || strings.Contains(low, "nonce") || strings.Contains(low, "gcm") {
 			t.Fatalf("%s: 错误响应不应暴露加解密内部细节: %s", tc.label, r)
 		}
 	}
 
-	// 服务详情：200，不报错，脱敏值回退为 ****
+	// 服务详情：200，不报错，存在的脱敏值回退为 ****
 	r = admin.get(fmt.Sprintf("/api/v1/services/%d", svc.ID))
 	r.expect(t, 200)
 	var detail model.Service
 	r.decode(t, &detail)
-	if len(detail.Credentials) != 2 {
-		t.Fatalf("详情应含 2 条凭据，实际 %d", len(detail.Credentials))
+	if len(detail.Credentials) != 3 {
+		t.Fatalf("详情应含 3 条凭据，实际 %d", len(detail.Credentials))
 	}
 	for _, c := range detail.Credentials {
-		if c.Masked != "****" {
-			t.Fatalf("解密失败时 masked 应为 ****，实际 %q", c.Masked)
+		if c.Masked != "" && c.Masked != "****" {
+			t.Fatalf("解密失败时第一值脱敏应为 ****，实际 %q", c.Masked)
 		}
-		if c.Value != "" {
-			t.Fatalf("详情不应包含明文 value")
+		if c.Masked2 != "****" {
+			t.Fatalf("解密失败时第二值脱敏应为 ****，实际 %q", c.Masked2)
+		}
+		if c.Value != "" || c.Value2 != "" {
+			t.Fatalf("详情不应包含明文: %+v", c)
 		}
 	}
 	// 进程未崩溃，探针正常
 	admin.get("/healthz").expect(t, 200)
 	admin.get("/readyz").expect(t, 200)
 
-	// MCP get_api（allow_cred_read=true）：plaintext_exposed=false，无 value
+	// MCP get_api（allow_cred_read=true）：plaintext_exposed=false，无明文
 	tok, tokenPlain, _ := admin.createToken("篡改读取-QA-" + suffix)
 	admin.patch(fmt.Sprintf("/api/v1/tokens/%d", tok.ID), map[string]any{"allow_cred_read": true}).expect(t, 200)
 	cs := connectMCP(t, srv, tokenPlain, nil)
@@ -256,15 +266,15 @@ func TestTamperedCiphertext(t *testing.T) {
 	if out.PlaintextExposed {
 		t.Fatalf("凭据全部解密失败时 plaintext_exposed 应为 false")
 	}
-	if len(out.Service.Credentials) != 2 {
-		t.Fatalf("get_api 应返回 2 条凭据，实际 %d", len(out.Service.Credentials))
+	if len(out.Service.Credentials) != 3 {
+		t.Fatalf("get_api 应返回 3 条凭据，实际 %d", len(out.Service.Credentials))
 	}
 	for _, c := range out.Service.Credentials {
-		if c.Value != "" {
-			t.Fatalf("解密失败时不应返回明文 value: %+v", c)
+		if c.Value != "" || c.Value2 != "" {
+			t.Fatalf("解密失败时不应返回明文: %+v", c)
 		}
-		if c.Masked != "****" {
-			t.Fatalf("解密失败时 masked 应为 ****，实际 %q", c.Masked)
+		if c.Masked2 != "****" {
+			t.Fatalf("解密失败时第二值脱敏应为 ****，实际 %q", c.Masked2)
 		}
 	}
 
@@ -282,8 +292,8 @@ func TestTamperedCiphertext(t *testing.T) {
 	if !foundErr {
 		t.Fatalf("解密失败的 reveal 应留下 status=error 的 credential.reveal 审计")
 	}
-	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), secret1, secret2)
-	assertNoSecrets(t, "服务日志", srv.LogText(), secret1, secret2, tokenPlain)
+	assertNoSecrets(t, "审计接口响应", auditRawAll(t, admin), id1, secret1, secret2, secret3)
+	assertNoSecrets(t, "服务日志", srv.LogText(), id1, secret1, secret2, secret3, tokenPlain)
 }
 
 // TestStartupMasterKeyValidation 验证主密钥缺失/非法时进程快速失败退出且日志不打印密钥，以及 keygen/version 子命令。
@@ -387,6 +397,7 @@ func TestCrossInstanceImportEncryption(t *testing.T) {
 	keyC := newMasterKey()
 	suffix := randSuffix()
 	svcName := "跨实例-QA-" + suffix
+	idCross := "qa-id-cross-" + randomHex(14)
 	secret := "qa-secret-cross-" + randomHex(14)
 
 	// 实例 A：创建数据并导出（含密文凭据）
@@ -394,17 +405,17 @@ func TestCrossInstanceImportEncryption(t *testing.T) {
 	a := newClient(t, srvA.BaseURL, true)
 	a.mustLogin(testAdminPassword)
 	svcA := createTestService(t, a, svcName, map[string]any{"tags": []string{"跨实例"}})
-	credA := a.createCredential(svcA.ID, map[string]any{"type": "key", "name": "跨实例凭据", "secret": secret})
+	credA := a.createCredential(svcA.ID, map[string]any{"type": "key", "name": "跨实例凭据", "secret": idCross, "secret2": secret})
 	rr := a.revealCredential(credA.ID)
 	rr.expect(t, 200)
 	var rv okResp
 	rr.decode(t, &rv)
-	if rv.Value != secret {
-		t.Fatalf("实例A reveal 应返回原明文")
+	if rv.Value != idCross || rv.Value2 != secret {
+		t.Fatalf("实例A reveal 应返回两个原明文")
 	}
 	exp := a.get("/api/v1/settings/export?include_credentials=true")
 	exp.expect(t, 200)
-	assertNoSecrets(t, "实例A 导出", exp.text(), secret, keyA)
+	assertNoSecrets(t, "实例A 导出", exp.text(), idCross, secret, keyA)
 	exportJSON := append([]byte(nil), exp.Body...)
 
 	cases := []struct {
@@ -445,33 +456,33 @@ func TestCrossInstanceImportEncryption(t *testing.T) {
 			credID := detail.Credentials[0].ID
 
 			if tc.wantValue {
-				if detail.Credentials[0].Masked != maskSecret(secret) {
-					t.Fatalf("同主密钥导入后 masked 应为 %q，实际 %q", maskSecret(secret), detail.Credentials[0].Masked)
+				if detail.Credentials[0].Masked != maskSecret(idCross) || detail.Credentials[0].Masked2 != maskSecret(secret) {
+					t.Fatalf("同主密钥导入后双值脱敏不符: %+v", detail.Credentials[0])
 				}
 				rv := c.revealCredential(credID)
 				rv.expect(t, 200)
 				var out okResp
 				rv.decode(t, &out)
-				if out.Value != secret {
-					t.Fatalf("同主密钥跨实例导入后 reveal 应还原原明文")
+				if out.Value != idCross || out.Value2 != secret {
+					t.Fatalf("同主密钥跨实例导入后 reveal 应还原两个明文")
 				}
 			} else {
-				if detail.Credentials[0].Masked != "****" {
-					t.Fatalf("主密钥不匹配时 masked 应为 ****，实际 %q", detail.Credentials[0].Masked)
+				if detail.Credentials[0].Masked2 != "****" {
+					t.Fatalf("主密钥不匹配时 masked2 应为 ****，实际 %q", detail.Credentials[0].Masked2)
 				}
 				rv := c.revealCredential(credID)
 				expectError(t, rv, 500, "DECRYPTION_FAILED")
-				assertNoSecrets(t, "主密钥不匹配 reveal 响应", rv.text(), secret)
+				assertNoSecrets(t, "主密钥不匹配 reveal 响应", rv.text(), idCross, secret)
 				// 进程与接口仍正常
 				c.get("/healthz").expect(t, 200)
 				c.get("/readyz").expect(t, 200)
 				createTestService(t, c, "不匹配后仍可用-QA-"+suffix, nil)
-				assertNoSecrets(t, "实例C 审计", auditRawAll(t, c), secret)
+				assertNoSecrets(t, "实例C 审计", auditRawAll(t, c), idCross, secret)
 			}
-			assertNoSecrets(t, "导入实例日志", srv.LogText(), secret, tc.masterKey)
+			assertNoSecrets(t, "导入实例日志", srv.LogText(), idCross, secret, tc.masterKey)
 		})
 	}
-	assertNoSecrets(t, "实例A 日志", srvA.LogText(), secret, keyA)
+	assertNoSecrets(t, "实例A 日志", srvA.LogText(), idCross, secret, keyA)
 }
 
 // TestBackupSubcommand 验证 apivault backup --out <path> 生成一致的 SQLite 快照。

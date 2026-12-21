@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"apivault/internal/migrate"
 	"apivault/internal/model"
 )
 
@@ -69,11 +71,11 @@ func TestOpenMigratePragmas(t *testing.T) {
 		t.Fatalf("新库 SchemaVersion=%d err=%v，期望 0", v, err)
 	}
 	applied, err := st.Migrate(ctx)
-	if err != nil || applied != 1 {
-		t.Fatalf("Migrate applied=%d err=%v，期望 1", applied, err)
+	if err != nil || applied != 2 {
+		t.Fatalf("Migrate applied=%d err=%v，期望 2", applied, err)
 	}
-	if v, err := st.SchemaVersion(ctx); err != nil || v != 1 {
-		t.Fatalf("SchemaVersion=%d err=%v，期望 1", v, err)
+	if v, err := st.SchemaVersion(ctx); err != nil || v != 2 {
+		t.Fatalf("SchemaVersion=%d err=%v，期望 2", v, err)
 	}
 	if applied, err := st.Migrate(ctx); err != nil || applied != 0 {
 		t.Fatalf("重复 Migrate applied=%d err=%v，期望 0", applied, err)
@@ -145,7 +147,7 @@ func TestForeignKeyCascadeAndConstraints(t *testing.T) {
 		if _, err := st.InsertEndpoint(ctx, tx, &model.Endpoint{ServiceID: id, Name: "ep", Method: "GET", URL: "/x", CreatedAt: "t0", UpdatedAt: "t0"}); err != nil {
 			return err
 		}
-		if _, err := st.InsertCredential(ctx, tx, &CredentialRow{ServiceID: id, Type: "key", Name: "c", Ciphertext: []byte{1, 2, 3}, Nonce: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, KeyVersion: 1, CreatedAt: "t0", UpdatedAt: "t0"}); err != nil {
+		if _, err := st.InsertCredential(ctx, tx, &CredentialRow{ServiceID: id, Type: "key", Name: "c", Value1Ciphertext: []byte{1, 2, 3}, Value1Nonce: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, Value2Ciphertext: []byte{4, 5, 6}, Value2Nonce: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, KeyVersion: 1, CreatedAt: "t0", UpdatedAt: "t0"}); err != nil {
 			return err
 		}
 		return nil
@@ -193,10 +195,10 @@ func TestForeignKeyCascadeAndConstraints(t *testing.T) {
 	if _, err := st.InsertEndpoint(ctx, w, &model.Endpoint{ServiceID: 99999, Name: "e4", Method: "GET", URL: "/a", CreatedAt: "t", UpdatedAt: "t"}); !IsForeignKeyViolation(err) {
 		t.Fatalf("不存在服务的端点应触发外键错误: %v", err)
 	}
-	if _, err := st.InsertCredential(ctx, w, &CredentialRow{ServiceID: dupID.ID, Type: "oauth", Name: "c", Ciphertext: []byte{1}, Nonce: []byte{1}, KeyVersion: 1, CreatedAt: "t", UpdatedAt: "t"}); err == nil {
+	if _, err := st.InsertCredential(ctx, w, &CredentialRow{ServiceID: dupID.ID, Type: "oauth", Name: "c", Value2Ciphertext: []byte{1}, Value2Nonce: []byte{1}, KeyVersion: 1, CreatedAt: "t", UpdatedAt: "t"}); err == nil {
 		t.Fatal("非法凭据类型应被 CHECK 拒绝")
 	}
-	if _, err := st.InsertCredential(ctx, w, &CredentialRow{ServiceID: 99999, Type: "key", Name: "c", Ciphertext: []byte{1}, Nonce: []byte{1}, KeyVersion: 1, CreatedAt: "t", UpdatedAt: "t"}); !IsForeignKeyViolation(err) {
+	if _, err := st.InsertCredential(ctx, w, &CredentialRow{ServiceID: 99999, Type: "key", Name: "c", Value2Ciphertext: []byte{1}, Value2Nonce: []byte{1}, KeyVersion: 1, CreatedAt: "t", UpdatedAt: "t"}); !IsForeignKeyViolation(err) {
 		t.Fatalf("不存在服务的凭据应触发外键错误: %v", err)
 	}
 	if _, err := st.InsertToken(ctx, w, &TokenRow{Name: "t1", TokenPrefix: "avt_aaaa", TokenHash: []byte{1}, CreatedAt: "t"}); err != nil {
@@ -339,7 +341,7 @@ func TestListServicesFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := "2026-12-25T00:00:00Z"
-	if _, err := st.InsertCredential(ctx, w, &CredentialRow{ServiceID: s3, Type: "key", Name: "k", Ciphertext: []byte{1}, Nonce: make([]byte, 12), KeyVersion: 1, ExpiresAt: &exp, CreatedAt: "t", UpdatedAt: "t"}); err != nil {
+	if _, err := st.InsertCredential(ctx, w, &CredentialRow{ServiceID: s3, Type: "key", Name: "k", Value2Ciphertext: []byte{1}, Value2Nonce: make([]byte, 12), KeyVersion: 1, ExpiresAt: &exp, CreatedAt: "t", UpdatedAt: "t"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -605,5 +607,104 @@ func TestConcurrentReadWrite(t *testing.T) {
 	}
 	if n, err := st.CountEndpointsByService(ctx, st.Read(), svcID); err != nil || n != 8 {
 		t.Fatalf("并发写入端点计数=%d err=%v，期望 8", n, err)
+	}
+}
+
+func TestCredentialTwoValuesCRUD(t *testing.T) {
+	st, _ := migratedStore(t)
+	ctx := context.Background()
+	svcID := insertSampleService(t, st, "DualCred", "", "", "", nil)
+	row := &CredentialRow{
+		ServiceID:        svcID,
+		Type:             "key",
+		Name:             "dual",
+		Value1Ciphertext: []byte("value1-ciphertext"),
+		Value1Nonce:      make([]byte, 12),
+		Value2Ciphertext: []byte("value2-ciphertext"),
+		Value2Nonce:      make([]byte, 12),
+		KeyVersion:       1,
+		CreatedAt:        "t0",
+		UpdatedAt:        "t0",
+	}
+	if err := st.InTx(ctx, func(tx *sql.Tx) error {
+		_, err := st.InsertCredential(ctx, tx, row)
+		return err
+	}); err != nil {
+		t.Fatalf("InsertCredential: %v", err)
+	}
+	got, err := st.GetCredentialByID(ctx, st.Read(), row.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetCredentialByID: %+v err=%v", got, err)
+	}
+	if !bytes.Equal(got.Value1Ciphertext, row.Value1Ciphertext) || !bytes.Equal(got.Value2Ciphertext, row.Value2Ciphertext) {
+		t.Fatalf("双值密文读写不一致: %+v", got)
+	}
+
+	// 仅保留第二值（bearer 或迁移遗留形态）
+	row.Value1Ciphertext = nil
+	row.Value1Nonce = nil
+	row.Type = "bearer"
+	if err := st.InTx(ctx, func(tx *sql.Tx) error { return st.UpdateCredential(ctx, tx, row) }); err != nil {
+		t.Fatalf("UpdateCredential: %v", err)
+	}
+	got, err = st.GetCredentialByID(ctx, st.Read(), row.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetCredentialByID after update: %+v err=%v", got, err)
+	}
+	if len(got.Value1Ciphertext) != 0 || len(got.Value1Nonce) != 0 {
+		t.Fatalf("第一值应已清空: %+v", got)
+	}
+	if !bytes.Equal(got.Value2Ciphertext, row.Value2Ciphertext) {
+		t.Fatal("第二值不应被修改")
+	}
+	list, err := st.ListCredentialsByService(ctx, st.Read(), svcID)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListCredentialsByService: %v err=%v", list, err)
+	}
+}
+
+func TestMigrateV1CredentialBecomesSecondValue(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	st, err := Open(dbPath, 2)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	all, err := migrate.All()
+	if err != nil || len(all) < 2 {
+		t.Fatalf("migrate.All: %v", err)
+	}
+	if _, err := st.Write().ExecContext(ctx, all[0].SQL); err != nil {
+		t.Fatalf("执行 0001: %v", err)
+	}
+	if _, err := st.Write().ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(1, 't0')`); err != nil {
+		t.Fatalf("记录版本 1: %v", err)
+	}
+	if _, err := st.Write().ExecContext(ctx, `INSERT INTO services(id, name, name_key, created_at, updated_at) VALUES(1, 'legacy', 'legacy', 't0', 't0')`); err != nil {
+		t.Fatalf("插入旧服务: %v", err)
+	}
+	oldCT := []byte("legacy-api-key-ciphertext")
+	oldNonce := make([]byte, 12)
+	if _, err := st.Write().ExecContext(ctx,
+		`INSERT INTO credentials(service_id, type, name, ciphertext, nonce, key_version, created_at, updated_at) VALUES(1, 'key', 'legacy', ?, ?, 1, 't0', 't0')`,
+		oldCT, oldNonce); err != nil {
+		t.Fatalf("插入旧凭据: %v", err)
+	}
+	applied, err := st.Migrate(ctx)
+	if err != nil || applied != 1 {
+		t.Fatalf("Migrate: applied=%d err=%v", applied, err)
+	}
+	var ct1, nonce1, ct2, nonce2 []byte
+	err = st.Read().QueryRowContext(ctx, `SELECT value1_ciphertext, value1_nonce, value2_ciphertext, value2_nonce FROM credentials WHERE id = 1`).
+		Scan(&ct1, &nonce1, &ct2, &nonce2)
+	if err != nil {
+		t.Fatalf("读取迁移后凭据: %v", err)
+	}
+	if len(ct1) != 0 || len(nonce1) != 0 {
+		t.Fatalf("第一值应为空: ct=%x nonce=%x", ct1, nonce1)
+	}
+	if !bytes.Equal(ct2, oldCT) || !bytes.Equal(nonce2, oldNonce) {
+		t.Fatalf("旧密文应原样成为第二值: ct=%x nonce=%x", ct2, nonce2)
 	}
 }

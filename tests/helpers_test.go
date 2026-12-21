@@ -615,6 +615,7 @@ type okResp struct {
 	Token     string `json:"token"`
 	Plaintext string `json:"plaintext"`
 	Value     string `json:"value"`
+	Value2    string `json:"value2"`
 }
 
 type authStatusResp struct {
