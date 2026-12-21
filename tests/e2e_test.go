@@ -637,7 +637,7 @@ func TestEndpointsCRUD(t *testing.T) {
 	}
 }
 
-// TestCredentialsCRUD 验证凭据增删改、脱敏、reveal、no-store、到期判断与审计脱敏。
+// TestCredentialsCRUD 验证凭据增删改、双值脱敏、reveal、no-store、到期判断与审计脱敏。
 func TestCredentialsCRUD(t *testing.T) {
 	_, c := newAdminTestServer(t)
 	suffix := randSuffix()
@@ -646,13 +646,14 @@ func TestCredentialsCRUD(t *testing.T) {
 		return fmt.Sprintf("/api/v1/services/%d/credentials", serviceID)
 	}
 
+	id1 := "qa-secret-id-" + randomHex(12)
 	secret := "qa-secret-key-" + randomHex(12)
-	// 创建 key 凭据
+	// 创建 key 凭据：第一值 SecretId，第二值 API Key
 	r := c.post(credURL(svc.ID), map[string]any{
-		"type": "key", "name": "Stripe Secret Key", "secret": secret, "expires_at": nil, "notes": "测试凭据",
+		"type": "key", "name": "Stripe Secret Key", "secret": id1, "secret2": secret, "expires_at": nil, "notes": "测试凭据",
 	})
 	r.expect(t, 201)
-	if strings.Contains(string(r.Body), secret) {
+	if strings.Contains(string(r.Body), secret) || strings.Contains(string(r.Body), id1) {
 		t.Fatalf("创建凭据响应不应包含明文: %s", r)
 	}
 	if strings.Contains(string(r.Body), "ciphertext") || strings.Contains(string(r.Body), "nonce") {
@@ -663,37 +664,37 @@ func TestCredentialsCRUD(t *testing.T) {
 	if cred.ID <= 0 || cred.Type != "key" || cred.Name != "Stripe Secret Key" {
 		t.Fatalf("创建凭据结果不符: %+v", cred)
 	}
-	if cred.Masked != maskSecret(secret) {
-		t.Fatalf("脱敏值应为 %q，实际 %q", maskSecret(secret), cred.Masked)
+	if cred.Masked != maskSecret(id1) || cred.Masked2 != maskSecret(secret) {
+		t.Fatalf("双值脱敏应为 %q / %q，实际 %q / %q", maskSecret(id1), maskSecret(secret), cred.Masked, cred.Masked2)
 	}
-	if cred.Value != "" {
-		t.Fatalf("管理接口不应返回凭据明文 value")
+	if cred.Value != "" || cred.Value2 != "" {
+		t.Fatalf("管理接口不应返回凭据明文")
 	}
 	if cred.ExpiresAt != nil || cred.Expiring {
 		t.Fatalf("未设置到期日的凭据 expires_at 应为 null 且 expiring=false: %+v", cred)
 	}
 	mustRFC3339(t, "created_at", cred.CreatedAt)
 
-	// 脱敏规则：<=8 返回 ****，9 返回 前3+****+后4
+	// 脱敏规则：<=8 返回 ****，9 返回 前3+****+后4；bearer 只显示第二值
 	short := "12345678"
 	mid := "ABCDEFGHI"
-	credShort := c.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "短凭据", "secret": short})
-	if credShort.Masked != "****" {
-		t.Fatalf("长度 8 的明文脱敏应为 ****，实际 %q", credShort.Masked)
+	credShort := c.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "短凭据", "secret2": short})
+	if credShort.Masked != "" || credShort.Masked2 != "****" {
+		t.Fatalf("bearer 脱敏异常: %+v", credShort)
 	}
-	credMid := c.createCredential(svc.ID, map[string]any{"type": "basic", "name": "中凭据", "secret": mid})
-	if credMid.Masked != "ABC****FGHI" {
-		t.Fatalf("长度 9 的明文脱敏应为 ABC****FGHI，实际 %q", credMid.Masked)
+	credMid := c.createCredential(svc.ID, map[string]any{"type": "basic", "name": "中凭据", "secret": "user", "secret2": mid})
+	if credMid.Masked2 != "ABC****FGHI" {
+		t.Fatalf("长度 9 的第二值脱敏应为 ABC****FGHI，实际 %q", credMid.Masked2)
 	}
 
 	// 到期判断：3 天后到期 → Expiring；60 天后 → 不 Expiring
 	soon := time.Now().UTC().Add(3 * 24 * time.Hour).Format(time.RFC3339)
 	far := time.Now().UTC().Add(60 * 24 * time.Hour).Format(time.RFC3339)
-	credSoon := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "三天到期", "secret": "qa-secret-soon-" + randomHex(8), "expires_at": soon})
+	credSoon := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "三天到期", "secret": "qa-id-soon", "secret2": "qa-secret-soon-" + randomHex(8), "expires_at": soon})
 	if credSoon.ExpiresAt == nil || *credSoon.ExpiresAt != soon || !credSoon.Expiring {
 		t.Fatalf("3 天后到期的凭据应 expiring=true 且 expires_at 一致: %+v", credSoon)
 	}
-	credFar := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "远期到期", "secret": "qa-secret-far-" + randomHex(8), "expires_at": far})
+	credFar := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "远期到期", "secret": "qa-id-far", "secret2": "qa-secret-far-" + randomHex(8), "expires_at": far})
 	if credFar.ExpiresAt == nil || *credFar.ExpiresAt != far || credFar.Expiring {
 		t.Fatalf("60 天后到期的凭据应 expiring=false: %+v", credFar)
 	}
@@ -704,31 +705,32 @@ func TestCredentialsCRUD(t *testing.T) {
 		label string
 		body  map[string]any
 	}{
-		{"type 非枚举", map[string]any{"type": "oauth", "name": "x", "secret": "qa-secret-123456"}},
-		{"name 为空", map[string]any{"type": "key", "name": "  ", "secret": "qa-secret-123456"}},
-		{"name 超 100 字符", map[string]any{"type": "key", "name": strings.Repeat("凭", 101), "secret": "qa-secret-123456"}},
-		{"secret 为空", map[string]any{"type": "key", "name": "x", "secret": ""}},
-		{"secret 超 8 KiB", map[string]any{"type": "key", "name": "x", "secret": strings.Repeat("s", 8193)}},
-		{"expires_at 非法格式", map[string]any{"type": "key", "name": "x", "secret": "qa-secret-123456", "expires_at": "not-a-time"}},
-		{"expires_at 已过期", map[string]any{"type": "key", "name": "x", "secret": "qa-secret-123456", "expires_at": now.Add(-1 * time.Hour).Format(time.RFC3339)}},
+		{"type 非枚举", map[string]any{"type": "oauth", "name": "x", "secret": "qa-id", "secret2": "qa-secret-123456"}},
+		{"name 为空", map[string]any{"type": "key", "name": "  ", "secret": "qa-id", "secret2": "qa-secret-123456"}},
+		{"name 超 100 字符", map[string]any{"type": "key", "name": strings.Repeat("凭", 101), "secret": "qa-id", "secret2": "qa-secret-123456"}},
+		{"secret2 为空", map[string]any{"type": "key", "name": "x", "secret": "qa-id"}},
+		{"secret 超 8 KiB", map[string]any{"type": "key", "name": "x", "secret": strings.Repeat("s", 8193), "secret2": "qa-secret-123456"}},
+		{"secret2 超 8 KiB", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": strings.Repeat("s", 8193)}},
+		{"expires_at 非法格式", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "qa-secret-123456", "expires_at": "not-a-time"}},
+		{"expires_at 已过期", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "qa-secret-123456", "expires_at": now.Add(-1 * time.Hour).Format(time.RFC3339)}},
 	}
 	for _, tc := range invalid {
 		expectError(t, c.post(credURL(svc.ID), tc.body), 400, "VALIDATION_ERROR")
 	}
-	// secret 恰好 8 KiB 允许
+	// secret2 恰好 8 KiB 允许
 	maxSecret := "qa-secret-max-" + strings.Repeat("m", 8192-len("qa-secret-max-"))
-	credMax := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "最大长度", "secret": maxSecret})
+	credMax := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "最大长度", "secret": "qa-id-max", "secret2": maxSecret})
 	if credMax.ID <= 0 || len(maxSecret) != 8192 {
 		t.Fatalf("测试数据构造错误: id=%d len=%d", credMax.ID, len(maxSecret))
 	}
 	// 创建到不存在的服务 → 404；非数字 id → 400
-	expectError(t, c.post(credURL(999999), map[string]any{"type": "key", "name": "x", "secret": "qa-secret-123456"}), 404, "NOT_FOUND")
-	expectError(t, c.post("/api/v1/services/abc/credentials", map[string]any{"type": "key", "name": "x", "secret": "qa-secret-123456"}), 400, "VALIDATION_ERROR")
+	expectError(t, c.post(credURL(999999), map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "qa-secret-123456"}), 404, "NOT_FOUND")
+	expectError(t, c.post("/api/v1/services/abc/credentials", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "qa-secret-123456"}), 400, "VALIDATION_ERROR")
 
 	// 服务详情：脱敏、无明文、计数与到期标记
 	r = c.get(fmt.Sprintf("/api/v1/services/%d", svc.ID))
 	r.expect(t, 200)
-	assertNoSecrets(t, "服务详情响应", r.text(), secret, maxSecret)
+	assertNoSecrets(t, "服务详情响应", r.text(), id1, secret, maxSecret)
 	if strings.Contains(r.text(), "ciphertext") || strings.Contains(r.text(), "nonce") {
 		t.Fatalf("服务详情不应包含 ciphertext/nonce: %s", r)
 	}
@@ -741,10 +743,10 @@ func TestCredentialsCRUD(t *testing.T) {
 		t.Fatalf("含 3 天后到期凭据的服务 expiring 应为 true")
 	}
 	for _, dc := range detail.Credentials {
-		if dc.Value != "" {
-			t.Fatalf("详情中的凭据不应包含明文 value: %+v", dc)
+		if dc.Value != "" || dc.Value2 != "" {
+			t.Fatalf("详情中的凭据不应包含明文: %+v", dc)
 		}
-		if dc.Masked == "" {
+		if dc.Masked == "" && dc.Masked2 == "" {
 			t.Fatalf("详情中的凭据必须有脱敏值: %+v", dc)
 		}
 	}
@@ -757,23 +759,23 @@ func TestCredentialsCRUD(t *testing.T) {
 		t.Fatalf("列表凭据计数/到期标记不符: %+v", lr.Items)
 	}
 
-	// 更新（留空 secret 保留原明文）
+	// 更新（两个值都留空保留原密文）
 	r = c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{
-		"type": "bearer", "name": "改名凭据", "secret": "", "expires_at": nil, "notes": "更新备注",
+		"type": "key", "name": "改名凭据", "secret": "", "secret2": "", "expires_at": nil, "notes": "更新备注",
 	})
 	r.expect(t, 200)
-	if strings.Contains(string(r.Body), secret) {
+	if strings.Contains(string(r.Body), secret) || strings.Contains(string(r.Body), id1) {
 		t.Fatalf("更新凭据响应不应包含明文: %s", r)
 	}
 	var upd model.Credential
 	r.decode(t, &upd)
-	if upd.Type != "bearer" || upd.Name != "改名凭据" || upd.Notes != "更新备注" {
+	if upd.Name != "改名凭据" || upd.Notes != "更新备注" {
 		t.Fatalf("凭据更新未生效: %+v", upd)
 	}
-	if upd.Masked != maskSecret(secret) {
-		t.Fatalf("留空 secret 更新后脱敏值应保持不变，期望 %q 实际 %q", maskSecret(secret), upd.Masked)
+	if upd.Masked != maskSecret(id1) || upd.Masked2 != maskSecret(secret) {
+		t.Fatalf("留空 secret 更新后脱敏值应保持不变: %+v", upd)
 	}
-	// reveal 返回原始明文
+	// reveal 返回原始两个明文
 	r = c.revealCredential(cred.ID)
 	r.expect(t, 200)
 	if cc := r.Header.Get("Cache-Control"); !strings.Contains(strings.ToLower(cc), "no-store") {
@@ -781,33 +783,33 @@ func TestCredentialsCRUD(t *testing.T) {
 	}
 	var rv okResp
 	r.decode(t, &rv)
-	if rv.Value != secret {
-		t.Fatalf("留空 secret 更新后 reveal 应返回原明文")
+	if rv.Value != id1 || rv.Value2 != secret {
+		t.Fatalf("reveal 应返回两个原明文: %+v", rv)
 	}
 
-	// 更新时替换明文
-	newSecret := "qa-secret-new-" + randomHex(12)
+	// 更新时只替换第二值
+	newSecret2 := "qa-secret-new-" + randomHex(12)
 	r = c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{
-		"type": "key", "name": "改名凭据", "secret": newSecret, "expires_at": nil, "notes": "",
+		"type": "key", "name": "改名凭据", "secret2": newSecret2, "expires_at": nil, "notes": "",
 	})
 	r.expect(t, 200)
-	if strings.Contains(string(r.Body), newSecret) {
+	if strings.Contains(string(r.Body), newSecret2) {
 		t.Fatalf("更新凭据响应不应包含新明文: %s", r)
 	}
 	r.decode(t, &upd)
-	if upd.Masked != maskSecret(newSecret) {
-		t.Fatalf("替换明文后脱敏值应为 %q，实际 %q", maskSecret(newSecret), upd.Masked)
+	if upd.Masked != maskSecret(id1) || upd.Masked2 != maskSecret(newSecret2) {
+		t.Fatalf("替换第二值后脱敏值不符: %+v", upd)
 	}
 	r = c.revealCredential(cred.ID)
 	r.expect(t, 200)
 	r.decode(t, &rv)
-	if rv.Value != newSecret {
-		t.Fatalf("更新明文后 reveal 应返回新明文")
+	if rv.Value != id1 || rv.Value2 != newSecret2 {
+		t.Fatalf("更新第二值后 reveal 不符: %+v", rv)
 	}
 
 	// 更新：清除到期日
 	r = c.put(fmt.Sprintf("/api/v1/credentials/%d", credSoon.ID), map[string]any{
-		"type": "key", "name": "三天到期", "secret": "", "expires_at": nil, "notes": "",
+		"type": "key", "name": "三天到期", "secret": "", "secret2": "", "expires_at": nil, "notes": "",
 	})
 	r.expect(t, 200)
 	var cleared model.Credential
@@ -821,16 +823,16 @@ func TestCredentialsCRUD(t *testing.T) {
 	}
 
 	// 更新校验
-	expectError(t, c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{"type": "oauth", "name": "x", "secret": ""}), 400, "VALIDATION_ERROR")
-	expectError(t, c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{"type": "key", "name": "x", "secret": "", "expires_at": now.Add(-time.Hour).Format(time.RFC3339)}), 400, "VALIDATION_ERROR")
-	expectError(t, c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{"type": "key", "name": "x", "secret": strings.Repeat("s", 8193)}), 400, "VALIDATION_ERROR")
-	expectError(t, c.put("/api/v1/credentials/999999", map[string]any{"type": "key", "name": "x", "secret": ""}), 404, "NOT_FOUND")
-	expectError(t, c.put("/api/v1/credentials/xyz", map[string]any{"type": "key", "name": "x", "secret": ""}), 400, "VALIDATION_ERROR")
+	expectError(t, c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{"type": "oauth", "name": "x", "secret2": ""}), 400, "VALIDATION_ERROR")
+	expectError(t, c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{"type": "key", "name": "x", "secret": "", "secret2": "", "expires_at": now.Add(-time.Hour).Format(time.RFC3339)}), 400, "VALIDATION_ERROR")
+	expectError(t, c.put(fmt.Sprintf("/api/v1/credentials/%d", cred.ID), map[string]any{"type": "key", "name": "x", "secret2": strings.Repeat("s", 8193)}), 400, "VALIDATION_ERROR")
+	expectError(t, c.put("/api/v1/credentials/999999", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "s"}), 404, "NOT_FOUND")
+	expectError(t, c.put("/api/v1/credentials/xyz", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "s"}), 400, "VALIDATION_ERROR")
 	// 更新失败后原明文未变
 	r = c.revealCredential(cred.ID)
 	r.expect(t, 200)
 	r.decode(t, &rv)
-	if rv.Value != newSecret {
+	if rv.Value != id1 || rv.Value2 != newSecret2 {
 		t.Fatalf("失败的更新不应影响原凭据明文")
 	}
 
@@ -847,6 +849,25 @@ func TestCredentialsCRUD(t *testing.T) {
 	detail = getServiceDetail(t, c, svc.ID)
 	if detail.CredentialCount != 5 {
 		t.Fatalf("删除后凭据数应为 5，实际 %d", detail.CredentialCount)
+	}
+
+	// 第一值可选：key 可留空，bearer 可携带第一值
+	noFirstSecret := "qa-secret-nofirst-" + randomHex(10)
+	bearerID := "qa-bearer-id-" + randomHex(10)
+	noFirst := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "无第一值", "secret2": noFirstSecret})
+	if noFirst.Masked != "" || noFirst.Masked2 != maskSecret(noFirstSecret) {
+		t.Fatalf("key 省略第一值时脱敏异常: %+v", noFirst)
+	}
+	bearerWithFirst := c.createCredential(svc.ID, map[string]any{"type": "bearer", "name": "带第一值", "secret": bearerID, "secret2": noFirstSecret})
+	if bearerWithFirst.Masked != maskSecret(bearerID) || bearerWithFirst.Masked2 != maskSecret(noFirstSecret) {
+		t.Fatalf("bearer 携带第一值时脱敏异常: %+v", bearerWithFirst)
+	}
+	r = c.revealCredential(bearerWithFirst.ID)
+	r.expect(t, 200)
+	var bv okResp
+	r.decode(t, &bv)
+	if bv.Value != bearerID || bv.Value2 != noFirstSecret {
+		t.Fatalf("bearer reveal 应返回两个原明文: %+v", bv)
 	}
 
 	// 审计：reveal 留痕且摘要不含明文；凭据类审计均不含明文
@@ -880,7 +901,7 @@ func TestCredentialsCRUD(t *testing.T) {
 		}
 	}
 	auditRaw := auditRawAll(t, c)
-	assertNoSecrets(t, "审计接口响应", auditRaw, secret, newSecret, maxSecret)
+	assertNoSecrets(t, "审计接口响应", auditRaw, id1, secret, newSecret2, maxSecret, noFirstSecret, bearerID)
 }
 
 // TestCredentialExpiryNormalization 验证带时区偏移的 expires_at 被规范化为 UTC（RFC3339 Z）且时间点不变。
@@ -893,7 +914,7 @@ func TestCredentialExpiryNormalization(t *testing.T) {
 		t.Fatalf("测试数据构造异常: %q", exp)
 	}
 	cred := c.createCredential(svc.ID, map[string]any{
-		"type": "key", "name": "带时区偏移", "secret": "qa-secret-offset-" + randomHex(8), "expires_at": exp,
+		"type": "key", "name": "带时区偏移", "secret": "qa-id-offset", "secret2": "qa-secret-offset-" + randomHex(8), "expires_at": exp,
 	})
 	if cred.ExpiresAt == nil {
 		t.Fatalf("expires_at 不应为空")
@@ -928,7 +949,7 @@ func TestDeleteCascade(t *testing.T) {
 	secret := "qa-secret-cascade-" + randomHex(10)
 	credIDs := make([]int64, 0, 2)
 	for i := 0; i < 2; i++ {
-		cr := c.createCredential(svc.ID, map[string]any{"type": "key", "name": fmt.Sprintf("凭据%d", i), "secret": secret})
+		cr := c.createCredential(svc.ID, map[string]any{"type": "key", "name": fmt.Sprintf("凭据%d", i), "secret": fmt.Sprintf("qa-id-%d", i), "secret2": secret})
 		credIDs = append(credIDs, cr.ID)
 	}
 	other := createTestService(t, c, "保留服务-QA-"+suffix, nil)
@@ -1132,7 +1153,7 @@ func TestAudit(t *testing.T) {
 	var svc model.Service
 	r.decode(t, &svc)
 	ep := c.createEndpoint(svc.ID, map[string]any{"name": "审计端点", "url": "/audit"})
-	cred := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "审计凭据", "secret": "qa-secret-audit-" + randomHex(8)})
+	cred := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "审计凭据", "secret": "qa-id-audit", "secret2": "qa-secret-audit-" + randomHex(8)})
 	c.revealCredential(cred.ID).expect(t, 200)
 	c.createToken("审计Token-QA-" + suffix)
 	c.put("/api/v1/settings", map[string]any{"expiry_warn_days": 15}).expect(t, 200)
@@ -1288,8 +1309,8 @@ func TestSettings(t *testing.T) {
 	if st.ExpiryWarnDays != 14 {
 		t.Fatalf("默认 expiry_warn_days 应为 14，实际 %d", st.ExpiryWarnDays)
 	}
-	if st.SchemaVersion != 1 {
-		t.Fatalf("schema_version 应为 1，实际 %d", st.SchemaVersion)
+	if st.SchemaVersion != 2 {
+		t.Fatalf("schema_version 应为 2，实际 %d", st.SchemaVersion)
 	}
 	if st.AppVersion == "" {
 		t.Fatalf("app_version 不应为空")
@@ -1329,7 +1350,7 @@ func TestSettings(t *testing.T) {
 	c.put("/api/v1/settings", map[string]any{"expiry_warn_days": 14}).expect(t, 200)
 	svc := createTestService(t, c, "到期测试-QA-"+randSuffix(), nil)
 	exp := time.Now().UTC().Add(20 * 24 * time.Hour).Format(time.RFC3339)
-	cred := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "20天到期", "secret": "qa-secret-exp-" + randomHex(8), "expires_at": exp})
+	cred := c.createCredential(svc.ID, map[string]any{"type": "key", "name": "20天到期", "secret": "qa-id-exp", "secret2": "qa-secret-exp-" + randomHex(8), "expires_at": exp})
 	if cred.Expiring {
 		t.Fatalf("阈值 14 天时 20 天后到期的凭据不应 expiring")
 	}
@@ -1407,8 +1428,9 @@ func TestExportImport(t *testing.T) {
 	})
 	c.createEndpoint(svcA.ID, map[string]any{"name": "A端点1", "method": "POST", "url": "https://a.example.com/v1/x", "params_desc": "p1", "notes": "n1"})
 	c.createEndpoint(svcA.ID, map[string]any{"name": "A端点2", "method": "GET", "url": "/a/health"})
+	idExport := "qa-id-export-" + randomHex(8)
 	secret := "qa-secret-export-" + randomHex(12)
-	credA := c.createCredential(svcA.ID, map[string]any{"type": "key", "name": "导出凭据", "secret": secret, "expires_at": nil, "notes": "导出备注"})
+	credA := c.createCredential(svcA.ID, map[string]any{"type": "key", "name": "导出凭据", "secret": idExport, "secret2": secret, "expires_at": nil, "notes": "导出备注"})
 	if credA.ID <= 0 {
 		t.Fatalf("创建导出凭据失败")
 	}
@@ -1423,11 +1445,11 @@ func TestExportImport(t *testing.T) {
 	if strings.Contains(rawNoCred, "ciphertext") || strings.Contains(rawNoCred, "nonce") {
 		t.Fatalf("include_credentials 默认 false 时不应包含 ciphertext/nonce: %s", truncateStr(rawNoCred, 600))
 	}
-	assertNoSecrets(t, "导出（不含凭据）", rawNoCred, secret)
+	assertNoSecrets(t, "导出（不含凭据）", rawNoCred, idExport, secret)
 	var expNoCred model.ExportData
 	r.decode(t, &expNoCred)
-	if expNoCred.SchemaVersion != 1 {
-		t.Fatalf("schemaVersion 应为 1，实际 %d", expNoCred.SchemaVersion)
+	if expNoCred.SchemaVersion != 2 {
+		t.Fatalf("schemaVersion 应为 2，实际 %d", expNoCred.SchemaVersion)
 	}
 	mustRFC3339(t, "exportedAt", expNoCred.ExportedAt)
 	if expNoCred.AppVersion == "" {
@@ -1452,8 +1474,8 @@ func TestExportImport(t *testing.T) {
 	r = c.get("/api/v1/settings/export?include_credentials=true")
 	r.expect(t, 200)
 	rawWithCred := r.text()
-	assertNoSecrets(t, "导出（含凭据）", rawWithCred, secret, plaintext)
-	for _, key := range []string{`"schemaVersion"`, `"exportedAt"`, `"appVersion"`, `"consoleUrl"`, `"docsUrl"`, `"expiryWarnDays"`, `"keyVersion"`, `"ciphertext"`, `"nonce"`} {
+	assertNoSecrets(t, "导出（含凭据）", rawWithCred, idExport, secret, plaintext)
+	for _, key := range []string{`"schemaVersion"`, `"exportedAt"`, `"appVersion"`, `"consoleUrl"`, `"docsUrl"`, `"expiryWarnDays"`, `"keyVersion"`, `"ciphertext"`, `"nonce"`, `"ciphertext2"`, `"nonce2"`} {
 		if !strings.Contains(rawWithCred, key) {
 			t.Fatalf("导出 JSON 缺少 camelCase 字段 %s", key)
 		}
@@ -1468,13 +1490,16 @@ func TestExportImport(t *testing.T) {
 	if ec.Type != "key" || ec.Name != "导出凭据" || ec.Notes != "导出备注" || ec.ExpiresAt != nil || ec.KeyVersion != 1 {
 		t.Fatalf("导出凭据元数据不符: %+v", ec)
 	}
-	ct, err := base64.StdEncoding.DecodeString(ec.Ciphertext)
+	ct, err := base64.StdEncoding.DecodeString(ec.Ciphertext2)
 	if err != nil || len(ct) <= 16 {
-		t.Fatalf("导出 ciphertext 应为非空 base64（GCM 密文+16 字节 tag）: err=%v len=%d", err, len(ct))
+		t.Fatalf("导出 ciphertext2 应为非空 base64（GCM 密文+16 字节 tag）: err=%v len=%d", err, len(ct))
 	}
-	nonce, err := base64.StdEncoding.DecodeString(ec.Nonce)
+	nonce, err := base64.StdEncoding.DecodeString(ec.Nonce2)
 	if err != nil || len(nonce) != 12 {
-		t.Fatalf("导出 nonce 应为 12 字节 base64: err=%v len=%d", err, len(nonce))
+		t.Fatalf("导出 nonce2 应为 12 字节 base64: err=%v len=%d", err, len(nonce))
+	}
+	if ct1, err := base64.StdEncoding.DecodeString(ec.Ciphertext); err != nil || len(ct1) <= 16 {
+		t.Fatalf("导出 ciphertext（第一值）应为非空 base64: err=%v len=%d", err, len(ct1))
 	}
 	if bEx := findExportService(t, &exported, nameB); len(bEx.Credentials) != 0 {
 		t.Fatalf("服务B 无凭据，导出不应包含 credentials")
@@ -1541,15 +1566,15 @@ func TestExportImport(t *testing.T) {
 	if detailA.EndpointCount != 1 || len(detailA.Endpoints) != 1 || detailA.Endpoints[0].Name != "导入端点1" || detailA.Endpoints[0].Method != "POST" {
 		t.Fatalf("导入A 端点不符: %+v", detailA.Endpoints)
 	}
-	if len(detailA.Credentials) != 1 || detailA.Credentials[0].Masked != maskSecret(secret) {
-		t.Fatalf("导入A 凭据脱敏值应为 %q: %+v", maskSecret(secret), detailA.Credentials)
+	if len(detailA.Credentials) != 1 || detailA.Credentials[0].Masked != maskSecret(idExport) || detailA.Credentials[0].Masked2 != maskSecret(secret) {
+		t.Fatalf("导入A 双值脱敏不符: %+v", detailA.Credentials)
 	}
 	r = c.revealCredential(detailA.Credentials[0].ID)
 	r.expect(t, 200)
 	var rv okResp
 	r.decode(t, &rv)
-	if rv.Value != secret {
-		t.Fatalf("导入的凭据应可用同一主密钥解密还原原明文")
+	if rv.Value != idExport || rv.Value2 != secret {
+		t.Fatalf("导入的凭据应可用同一主密钥解密还原两个明文: %+v", rv)
 	}
 	// Token / 会话 / 审计不受导入影响
 	var tl struct {
@@ -1608,18 +1633,18 @@ func TestExportImport(t *testing.T) {
 		rr.expect(t, 200)
 		var v okResp
 		rr.decode(t, &v)
-		if v.Value != secret {
-			t.Fatalf("%s: 回滚后凭据明文被破坏", label)
+		if v.Value != idExport || v.Value2 != secret {
+			t.Fatalf("%s: 回滚后凭据明文被破坏: %+v", label, v)
 		}
 	}
 
-	// 非法导入 1：schemaVersion != 1（必须在清空数据前拒绝）
+	// 非法导入 1：schemaVersion != 2（必须在清空数据前拒绝）
 	bad := cloneExport(t, imported)
-	bad.SchemaVersion = 2
+	bad.SchemaVersion = 1
 	bad.Settings.ExpiryWarnDays = 99
-	bad.Services[0].Name = "不应出现-SchemaV2-QA-" + suffix
+	bad.Services[0].Name = "不应出现-SchemaV1-QA-" + suffix
 	expectError(t, c.post("/api/v1/settings/import", &bad), 400, "VALIDATION_ERROR")
-	checkUnchanged("schemaVersion=2")
+	checkUnchanged("schemaVersion=1")
 
 	bad = cloneExport(t, imported)
 	bad.SchemaVersion = 0
@@ -1644,7 +1669,7 @@ func TestExportImport(t *testing.T) {
 
 	// 非法导入 4：非 JSON / 未知字段
 	expectError(t, c.post("/api/v1/settings/import", `{"schemaVersion":`), 400, "VALIDATION_ERROR")
-	expectError(t, c.post("/api/v1/settings/import", `{"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","appVersion":"x","services":[],"settings":{"expiryWarnDays":14},"unknown":1}`), 400, "VALIDATION_ERROR")
+	expectError(t, c.post("/api/v1/settings/import", `{"schemaVersion":2,"exportedAt":"2026-01-01T00:00:00Z","appVersion":"x","services":[],"settings":{"expiryWarnDays":14},"unknown":1}`), 400, "VALIDATION_ERROR")
 	checkUnchanged("非法 JSON/未知字段")
 
 	// data.import 失败也留痕
@@ -1743,10 +1768,10 @@ func TestErrorsAndPaths(t *testing.T) {
 		{"PUT", "/api/v1/services/999999", map[string]any{"name": "不存在"}},
 		{"DELETE", "/api/v1/services/999999", nil},
 		{"POST", "/api/v1/services/999999/endpoints", map[string]any{"name": "x", "url": "/x"}},
-		{"POST", "/api/v1/services/999999/credentials", map[string]any{"type": "key", "name": "x", "secret": "qa-secret-123456"}},
+		{"POST", "/api/v1/services/999999/credentials", map[string]any{"type": "key", "name": "x", "secret": "qa-id", "secret2": "qa-secret-123456"}},
 		{"PUT", "/api/v1/endpoints/999999", map[string]any{"name": "x", "method": "GET", "url": "/x"}},
 		{"DELETE", "/api/v1/endpoints/999999", nil},
-		{"PUT", "/api/v1/credentials/999999", map[string]any{"type": "key", "name": "x", "secret": ""}},
+		{"PUT", "/api/v1/credentials/999999", map[string]any{"type": "key", "name": "x", "secret": "", "secret2": ""}},
 		{"DELETE", "/api/v1/credentials/999999", nil},
 		{"POST", "/api/v1/credentials/999999/reveal", nil},
 		{"PATCH", "/api/v1/tokens/999999", map[string]any{"name": "x"}},

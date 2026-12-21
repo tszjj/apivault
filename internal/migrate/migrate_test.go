@@ -33,6 +33,27 @@ func TestAllMigrations(t *testing.T) {
 	}
 }
 
+func TestTwoValuesMigrationSQL(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(all) < 2 || all[1].Name != "0002_credential_two_values.sql" {
+		t.Fatalf("第二迁移异常: %+v", all)
+	}
+	sql := all[1].SQL
+	for _, want := range []string{
+		"RENAME COLUMN ciphertext TO value2_ciphertext",
+		"RENAME COLUMN nonce TO value2_nonce",
+		"ADD COLUMN value1_ciphertext BLOB",
+		"ADD COLUMN value1_nonce BLOB",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("0002 迁移缺少片段: %q", want)
+		}
+	}
+}
+
 func TestInitMigrationDDL(t *testing.T) {
 	all, err := All()
 	if err != nil {

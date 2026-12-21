@@ -27,7 +27,7 @@ const (
 	settingExpiryWarnDays         = "expiry_warn_days"
 
 	defaultExpiryWarnDays = 14
-	exportSchemaVersion   = 1
+	exportSchemaVersion   = 2
 )
 
 // Config 是 Service 的构造配置。

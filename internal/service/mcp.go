@@ -10,7 +10,6 @@ import (
 
 	"apivault/internal/apperr"
 	"apivault/internal/audit"
-	"apivault/internal/crypto"
 	"apivault/internal/model"
 	"apivault/internal/store"
 )
@@ -425,8 +424,8 @@ func (s *Service) McpAddEndpoint(ctx context.Context, c model.Caller, in McpAddE
 // McpAddCredential 新增凭据（只增不改不删）：
 //   - 授权闸门：调用方 Token 必须开启 allow_cred_write，否则返回 Forbidden；
 //   - 服务必须已存在（按服务名或数字 id 解析），不自动创建服务；
-//   - 凭据明文立即加密落库（AES-256-GCM），返回值只含脱敏值，绝不回显明文；
-//   - 每次调用写审计 mcp.add_credential（摘要中 secret 恒为 ***）；
+//   - 凭据明文值立即加密落库（AES-256-GCM，第一值可为空），返回值只含脱敏值，绝不回显明文；
+//   - 每次调用写审计 mcp.add_credential（摘要中 secret 与 secret2 恒为 ***）；
 //   - 名称重复语义与 CreateCredential 一致：库内无 (service_id, name) 唯一约束，允许同名多条凭据。
 func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAddCredentialInput) (*model.Credential, error) {
 	start := time.Now()
@@ -435,6 +434,7 @@ func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAd
 		"name":       in.Name,
 		"type":       in.Type,
 		"secret":     in.Secret,
+		"secret2":    in.Secret2,
 		"notes":      in.Notes,
 		"expires_at": in.ExpiresAt,
 	})
@@ -447,6 +447,7 @@ func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAd
 		Type:      in.Type,
 		Name:      in.Name,
 		Secret:    in.Secret,
+		Secret2:   in.Secret2,
 		ExpiresAt: in.ExpiresAt,
 		Notes:     in.Notes,
 	}, true)
@@ -471,7 +472,6 @@ func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAd
 		s.mcpAuditFailure(ctx, c, "mcp.add_credential", "credential", "", summary, start, err)
 		return nil, err
 	}
-	const keyVersion = 1
 	nowStr := formatTS(now)
 	var created *model.Credential
 	err = s.st.InTx(ctx, func(tx *sql.Tx) error {
@@ -482,21 +482,23 @@ func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAd
 		if srow == nil {
 			return apperr.NotFound("未找到服务")
 		}
-		ciphertext, nonce, err := s.cipher.Encrypt(srow.ID, 0, keyVersion, norm.Secret)
+		v1ct, v1nonce, v2ct, v2nonce, err := s.encryptCredentialValues(srow.ID, 0, norm.Secret, norm.Secret2)
 		if err != nil {
 			return err
 		}
 		row := &store.CredentialRow{
-			ServiceID:  srow.ID,
-			Type:       norm.Type,
-			Name:       norm.Name,
-			Ciphertext: ciphertext,
-			Nonce:      nonce,
-			KeyVersion: keyVersion,
-			ExpiresAt:  norm.ExpiresAt,
-			Notes:      norm.Notes,
-			CreatedAt:  nowStr,
-			UpdatedAt:  nowStr,
+			ServiceID:        srow.ID,
+			Type:             norm.Type,
+			Name:             norm.Name,
+			Value1Ciphertext: v1ct,
+			Value1Nonce:      v1nonce,
+			Value2Ciphertext: v2ct,
+			Value2Nonce:      v2nonce,
+			KeyVersion:       credentialKeyVersion,
+			ExpiresAt:        norm.ExpiresAt,
+			Notes:            norm.Notes,
+			CreatedAt:        nowStr,
+			UpdatedAt:        nowStr,
 		}
 		id, err := s.st.InsertCredential(ctx, tx, row)
 		if err != nil {
@@ -520,7 +522,8 @@ func (s *Service) McpAddCredential(ctx context.Context, c model.Caller, in McpAd
 			ExpiresAt: norm.ExpiresAt,
 			Expiring:  isExpiring(norm.ExpiresAt, s.expiryThreshold(warnDays)),
 			Notes:     norm.Notes,
-			Masked:    crypto.MaskSecret(norm.Secret),
+			Masked:    maskCredentialValue(norm.Secret),
+			Masked2:   maskCredentialValue(norm.Secret2),
 			CreatedAt: nowStr,
 			UpdatedAt: nowStr,
 		}

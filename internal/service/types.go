@@ -19,11 +19,14 @@ type EndpointInput struct {
 	Notes      string `json:"notes"`
 }
 
-// CredentialInput 是新建/更新凭据的输入；更新时 Secret 留空表示不改明文。
+// CredentialInput 是新建/更新凭据的输入。
+// Secret 为第一值（SecretId / 用户名），Secret2 为第二值（API Key / 密码 / Token，创建时必填）。
+// 第一值对所有类型均可选，不做非空校验；更新时对应值留空表示保留原密文。
 type CredentialInput struct {
 	Type      string  `json:"type"`
 	Name      string  `json:"name"`
 	Secret    string  `json:"secret"`
+	Secret2   string  `json:"secret2"`
 	ExpiresAt *string `json:"expires_at"`
 	Notes     string  `json:"notes"`
 }
@@ -69,12 +72,14 @@ type McpAddEndpointInput struct {
 }
 
 // McpAddCredentialInput 是 MCP add_credential 工具入参。
-// Secret 为明文，仅在服务层内加密落库，绝不回显。
+// Secret 为第一值，所有类型均可留空；Secret2 为第二值，所有类型必填。
+// 明文仅在服务层内加密落库，绝不回显。
 type McpAddCredentialInput struct {
 	Service   string  `json:"service"` // 必填：服务名或数字 id
 	Name      string  `json:"name"`    // 必填：凭据名称
 	Type      string  `json:"type"`    // 必填：key|bearer|basic
-	Secret    string  `json:"secret"`  // 必填：明文，服务端加密落库
+	Secret    string  `json:"secret"`  // 第一值（可选）：SecretId / 用户名等标识
+	Secret2   string  `json:"secret2"` // 第二值：API Key / 密码 / Token，必填
 	Notes     string  `json:"notes"`
 	ExpiresAt *string `json:"expires_at"` // 可空
 }

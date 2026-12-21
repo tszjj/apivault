@@ -30,7 +30,9 @@ type Endpoint struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
-// Credential 对外永不包含密文与 nonce。Value 仅在 MCP 允许读取明文时填充。
+// Credential 对外永不包含密文与 nonce。
+// 第一值（secret）：SecretId / 用户名；第二值（secret2）：API Key / 密码 / Token。
+// Value/Value2 仅在 MCP 允许读取明文时填充。
 type Credential struct {
 	ID        int64   `json:"id"`
 	ServiceID int64   `json:"service_id,omitempty"`
@@ -39,8 +41,10 @@ type Credential struct {
 	ExpiresAt *string `json:"expires_at"`
 	Expiring  bool    `json:"expiring"`
 	Notes     string  `json:"notes"`
-	Masked    string  `json:"masked"`
+	Masked    string  `json:"masked,omitempty"`
+	Masked2   string  `json:"masked2,omitempty"`
 	Value     string  `json:"value,omitempty"`
+	Value2    string  `json:"value2,omitempty"`
 	CreatedAt string  `json:"created_at"`
 	UpdatedAt string  `json:"updated_at"`
 }
@@ -144,13 +148,15 @@ type ExportEndpoint struct {
 }
 
 type ExportCredential struct {
-	Type       string  `json:"type"`
-	Name       string  `json:"name"`
-	Ciphertext string  `json:"ciphertext"` // base64
-	Nonce      string  `json:"nonce"`      // base64
-	KeyVersion int     `json:"keyVersion"`
-	ExpiresAt  *string `json:"expiresAt"`
-	Notes      string  `json:"notes"`
+	Type        string  `json:"type"`
+	Name        string  `json:"name"`
+	Ciphertext  string  `json:"ciphertext,omitempty"`  // 第一值密文 base64，可为空
+	Nonce       string  `json:"nonce,omitempty"`       // 第一值 nonce base64，可为空
+	Ciphertext2 string  `json:"ciphertext2"`           // 第二值密文 base64，必填
+	Nonce2      string  `json:"nonce2"`                // 第二值 nonce base64，必填
+	KeyVersion  int     `json:"keyVersion"`
+	ExpiresAt   *string `json:"expiresAt"`
+	Notes       string  `json:"notes"`
 }
 
 type ExportSettings struct {

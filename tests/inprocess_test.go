@@ -130,23 +130,24 @@ func TestInProcessAdminCoverage(t *testing.T) {
 		"name": "bad", "method": "TRACE", "url": "https://api.example.com/x",
 	}), 400, "VALIDATION_ERROR")
 
+	secretID := "qa-id-" + randomHex(8)
 	secret := "qa-secret-" + randomHex(8)
-	cred := c.createCredential(main.ID, map[string]any{"type": "key", "name": "primary", "secret": secret})
-	if cred.Masked == secret || cred.Value != "" {
-		t.Fatalf("凭据响应不应包含明文: %+v", cred)
+	cred := c.createCredential(main.ID, map[string]any{"type": "key", "name": "primary", "secret": secretID, "secret2": secret})
+	if cred.Masked != maskSecret(secretID) || cred.Masked2 != maskSecret(secret) || cred.Value != "" || cred.Value2 != "" {
+		t.Fatalf("凭据响应应只含两个脱敏值: %+v", cred)
 	}
 	rr := c.revealCredential(cred.ID).expect(t, 200)
 	if rr.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("reveal 响应缺少 Cache-Control: no-store")
 	}
 	c.put("/api/v1/credentials/"+idPath(cred.ID), map[string]any{
-		"type": "key", "name": "primary2", "secret": "", "notes": "rotated",
+		"type": "key", "name": "primary2", "secret": "", "secret2": "", "notes": "rotated",
 	}).expect(t, 200)
 
 	// 临时资产：删除链路与 404
 	tmp := createTestService(t, c, "inproc-tmp-"+randSuffix(), nil)
 	tmpEp := c.createEndpoint(tmp.ID, map[string]any{"name": "tmp", "method": "GET", "url": "https://api.example.com/tmp"})
-	tmpCred := c.createCredential(tmp.ID, map[string]any{"type": "bearer", "name": "tmp", "secret": "qa-secret-" + randomHex(6)})
+	tmpCred := c.createCredential(tmp.ID, map[string]any{"type": "bearer", "name": "tmp", "secret2": "qa-secret-" + randomHex(6)})
 	c.delete("/api/v1/credentials/"+idPath(tmpCred.ID)).expect(t, 200)
 	c.delete("/api/v1/endpoints/"+idPath(tmpEp.ID)).expect(t, 200)
 	c.delete("/api/v1/services/"+idPath(tmp.ID)).expect(t, 200)
@@ -177,7 +178,7 @@ func TestInProcessAdminCoverage(t *testing.T) {
 	if len(exp.Services) == 0 {
 		t.Fatalf("导出内容为空")
 	}
-	expectError(t, c.post("/api/v1/settings/import", map[string]any{"schemaVersion": 2}), 400, "VALIDATION_ERROR")
+	expectError(t, c.post("/api/v1/settings/import", map[string]any{"schemaVersion": 1}), 400, "VALIDATION_ERROR")
 	var imp struct {
 		Services    int `json:"services"`
 		Endpoints   int `json:"endpoints"`
@@ -241,11 +242,11 @@ func TestInProcessSetupAndErrorPaths(t *testing.T) {
 	expectError(t, c.put("/api/v1/endpoints/abc", map[string]any{"name": "x", "method": "GET", "url": "https://x"}), 400, "VALIDATION_ERROR")
 	expectError(t, c.put("/api/v1/endpoints/999999", map[string]any{"name": "x", "method": "GET", "url": "https://x"}), 404, "NOT_FOUND")
 	expectError(t, c.delete("/api/v1/endpoints/999999"), 404, "NOT_FOUND")
-	expectError(t, c.put("/api/v1/credentials/999999", map[string]any{"type": "key", "name": "x", "secret": "s"}), 404, "NOT_FOUND")
+	expectError(t, c.put("/api/v1/credentials/999999", map[string]any{"type": "key", "name": "x", "secret": "id", "secret2": "s"}), 404, "NOT_FOUND")
 	expectError(t, c.delete("/api/v1/credentials/999999"), 404, "NOT_FOUND")
 	expectError(t, c.post("/api/v1/credentials/999999/reveal", nil), 404, "NOT_FOUND")
 	expectError(t, c.post("/api/v1/services/999999/endpoints", map[string]any{"name": "x", "method": "GET", "url": "https://x"}), 404, "NOT_FOUND")
-	expectError(t, c.post("/api/v1/services/999999/credentials", map[string]any{"type": "key", "name": "x", "secret": "s"}), 404, "NOT_FOUND")
+	expectError(t, c.post("/api/v1/services/999999/credentials", map[string]any{"type": "key", "name": "x", "secret": "id", "secret2": "s"}), 404, "NOT_FOUND")
 	expectError(t, c.put("/api/v1/services/999999", map[string]any{"name": "x"}), 404, "NOT_FOUND")
 	expectError(t, c.delete("/api/v1/services/999999"), 404, "NOT_FOUND")
 	expectError(t, c.patch("/api/v1/tokens/999999", map[string]any{"name": "x"}), 404, "NOT_FOUND")
@@ -383,9 +384,10 @@ func TestInProcessMcpCoverage(t *testing.T) {
 	}
 
 	// add_credential：未开启 allow_cred_write 时被拒；开启后可登记凭据且不回显明文
+	credID := "qa-id-" + randomHex(8)
 	credSecret := "qa-secret-" + randomHex(8)
 	deniedRes := callTool(t, cs, "add_credential", map[string]any{
-		"service": addOut.Service.Name, "name": "agent-key", "type": "key", "secret": credSecret,
+		"service": addOut.Service.Name, "name": "agent-key", "type": "key", "secret": credID, "secret2": credSecret,
 	})
 	if !deniedRes.IsError {
 		t.Fatalf("allow_cred_write 未开启时 add_credential 应返回 isError=true")
@@ -395,24 +397,24 @@ func TestInProcessMcpCoverage(t *testing.T) {
 	}
 	admin.patch("/api/v1/tokens/"+idPath(tok.ID), map[string]any{"allow_cred_write": true}).expect(t, 200)
 	credRes := callTool(t, cs, "add_credential", map[string]any{
-		"service": addOut.Service.Name, "name": "agent-key", "type": "key", "secret": credSecret, "notes": "inproc",
+		"service": addOut.Service.Name, "name": "agent-key", "type": "key", "secret": credID, "secret2": credSecret, "notes": "inproc",
 	})
 	credOut := decodeStructured[mcpAddCredentialOut](t, credRes)
 	if credOut.Credential.ID <= 0 || credOut.Credential.Name != "agent-key" || credOut.Credential.Type != "key" {
 		t.Fatalf("add_credential 返回凭据字段不符: %+v", credOut.Credential)
 	}
-	if credOut.Credential.Masked != maskSecret(credSecret) {
-		t.Fatalf("add_credential masked 应为 %q，实际 %q", maskSecret(credSecret), credOut.Credential.Masked)
+	if credOut.Credential.Masked != maskSecret(credID) || credOut.Credential.Masked2 != maskSecret(credSecret) {
+		t.Fatalf("add_credential 脱敏值应为 %q / %q，实际 %+v", maskSecret(credID), maskSecret(credSecret), credOut.Credential)
 	}
-	if credOut.Credential.Value != "" {
+	if credOut.Credential.Value != "" || credOut.Credential.Value2 != "" {
 		t.Fatalf("add_credential 响应不应包含凭据明文: %+v", credOut.Credential)
 	}
-	assertNoSecrets(t, "add_credential 结果", toolResultText(credRes)+structuredJSON(t, credRes), credSecret)
-	// 非法 type / 空 secret / 服务不存在 → isError=true
+	assertNoSecrets(t, "add_credential 结果", toolResultText(credRes)+structuredJSON(t, credRes), credID, credSecret)
+	// 非法 type / 空 secret2 / 服务不存在 → isError=true
 	for _, args := range []map[string]any{
-		{"service": addOut.Service.Name, "name": "x", "type": "invalid", "secret": "s"},
-		{"service": addOut.Service.Name, "name": "x", "type": "key", "secret": ""},
-		{"service": "no-such-service-" + randSuffix(), "name": "x", "type": "key", "secret": "s"},
+		{"service": addOut.Service.Name, "name": "x", "type": "invalid", "secret2": "s"},
+		{"service": addOut.Service.Name, "name": "x", "type": "key", "secret2": ""},
+		{"service": "no-such-service-" + randSuffix(), "name": "x", "type": "key", "secret2": "s"},
 	} {
 		if res := callTool(t, cs, "add_credential", args); !res.IsError {
 			t.Fatalf("add_credential 非法入参 %v 应返回 isError=true", args)
@@ -420,8 +422,9 @@ func TestInProcessMcpCoverage(t *testing.T) {
 	}
 
 	// 打开明文开关后 get_api 返回明文
-	secret := "qa-secret-" + randomHex(8)
-	cred := admin.createCredential(addOut.Service.ID, map[string]any{"type": "key", "name": "k", "secret": secret})
+	secretID2 := "qa-id-" + randomHex(8)
+	secret2 := "qa-secret-" + randomHex(8)
+	cred := admin.createCredential(addOut.Service.ID, map[string]any{"type": "key", "name": "k", "secret": secretID2, "secret2": secret2})
 	admin.patch("/api/v1/tokens/"+idPath(tok.ID), map[string]any{"allow_cred_read": true}).expect(t, 200)
 	gPlain := decodeStructured[mcpGetAPIOut](t, callTool(t, cs, "get_api", map[string]any{"id": addOut.Service.ID}))
 	if !gPlain.PlaintextExposed || len(gPlain.Service.Credentials) != 2 {
@@ -429,7 +432,7 @@ func TestInProcessMcpCoverage(t *testing.T) {
 	}
 	foundPlain := false
 	for _, c := range gPlain.Service.Credentials {
-		if c.ID == cred.ID && c.Value == secret {
+		if c.ID == cred.ID && c.Value == secretID2 && c.Value2 == secret2 {
 			foundPlain = true
 		}
 	}

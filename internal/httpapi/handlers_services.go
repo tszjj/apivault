@@ -191,7 +191,8 @@ func (s *Server) handleDeleteCredential(w http.ResponseWriter, r *http.Request, 
 }
 
 type revealResponse struct {
-	Value string `json:"value"`
+	Value  string `json:"value,omitempty"`
+	Value2 string `json:"value2,omitempty"`
 }
 
 func (s *Server) handleRevealCredential(w http.ResponseWriter, r *http.Request, params map[string]string) {
@@ -200,11 +201,11 @@ func (s *Server) handleRevealCredential(w http.ResponseWriter, r *http.Request, 
 		s.writeError(w, r, ae)
 		return
 	}
-	value, err := s.svc.RevealCredential(r.Context(), s.caller(r), id)
+	value, value2, err := s.svc.RevealCredential(r.Context(), s.caller(r), id)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, revealResponse{Value: value})
+	writeJSON(w, http.StatusOK, revealResponse{Value: value, Value2: value2})
 }

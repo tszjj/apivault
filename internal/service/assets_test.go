@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"apivault/internal/crypto"
 	"apivault/internal/model"
 )
 
@@ -156,10 +157,10 @@ func TestServiceCRUDAndValidation(t *testing.T) {
 	if ep.Method != "GET" {
 		t.Fatalf("默认 method 应为 GET: %q", ep.Method)
 	}
-	if _, err := e.svc.CreateCredential(ctx, c, created.ID, CredentialInput{Type: "key", Name: "k1", Secret: "secret-value-123456"}); err != nil {
+	if _, err := e.svc.CreateCredential(ctx, c, created.ID, CredentialInput{Type: "key", Name: "k1", Secret: "secret-id-123456", Secret2: "secret-value-123456"}); err != nil {
 		t.Fatalf("CreateCredential: %v", err)
 	}
-	if _, err := e.svc.CreateCredential(ctx, c, created.ID, CredentialInput{Type: "bearer", Name: "k2", Secret: "another-secret-123456"}); err != nil {
+	if _, err := e.svc.CreateCredential(ctx, c, created.ID, CredentialInput{Type: "bearer", Name: "k2", Secret2: "another-secret-123456"}); err != nil {
 		t.Fatalf("CreateCredential: %v", err)
 	}
 	res, err := e.svc.DeleteService(ctx, c, created.ID)
@@ -352,40 +353,43 @@ func TestCredentialLifecycleAndReveal(t *testing.T) {
 	c := adminCaller()
 
 	svc, _ := e.svc.CreateService(ctx, c, ServiceInput{Name: "CredSvc"})
+	const first1 = "id-live-ABCDEFGH"
 	const secret1 = "sk-live-1234567890abcdef"
 	future := e.clock.Now().Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	soon := e.clock.Now().Add(3 * 24 * time.Hour).UTC().Format(time.RFC3339)
 
-	// 校验
+	// 校验：第二值必填，第一值对所有类型均可选
 	bad := []CredentialInput{
-		{Type: "oauth", Name: "c", Secret: secret1},
-		{Type: "", Name: "c", Secret: secret1},
-		{Type: "key", Name: "", Secret: secret1},
-		{Type: "key", Name: strings.Repeat("n", 101), Secret: secret1},
-		{Type: "key", Name: "c", Secret: ""},
-		{Type: "key", Name: "c", Secret: strings.Repeat("s", 8193)},
-		{Type: "key", Name: "c", Secret: secret1, ExpiresAt: strPtr("not-a-time")},
-		{Type: "key", Name: "c", Secret: secret1, ExpiresAt: strPtr("2026-12-19T00:00:00Z")},
-		{Type: "key", Name: "c", Secret: secret1, ExpiresAt: strPtr("2026-12-20T10:00:00Z")}, // 等于当前时间不算晚于
-		{Type: "key", Name: "c", Secret: secret1, Notes: strings.Repeat("n", 4001)},
+		{Type: "oauth", Name: "c", Secret: first1, Secret2: secret1},
+		{Type: "", Name: "c", Secret: first1, Secret2: secret1},
+		{Type: "key", Name: "", Secret: first1, Secret2: secret1},
+		{Type: "key", Name: strings.Repeat("n", 101), Secret: first1, Secret2: secret1},
+		{Type: "key", Name: "c", Secret: first1, Secret2: ""},
+		{Type: "bearer", Name: "c", Secret2: ""},
+		{Type: "key", Name: "c", Secret: strings.Repeat("s", 8193), Secret2: secret1},
+		{Type: "key", Name: "c", Secret: first1, Secret2: strings.Repeat("s", 8193)},
+		{Type: "key", Name: "c", Secret: first1, Secret2: secret1, ExpiresAt: strPtr("not-a-time")},
+		{Type: "key", Name: "c", Secret: first1, Secret2: secret1, ExpiresAt: strPtr("2026-12-19T00:00:00Z")},
+		{Type: "key", Name: "c", Secret: first1, Secret2: secret1, ExpiresAt: strPtr("2026-12-20T10:00:00Z")},
+		{Type: "key", Name: "c", Secret: first1, Secret2: secret1, Notes: strings.Repeat("n", 4001)},
 	}
 	for _, in := range bad {
 		_, err := e.svc.CreateCredential(ctx, c, svc.ID, in)
 		wantAppErr(t, err, 400, "VALIDATION_ERROR")
 	}
-	_, err := e.svc.CreateCredential(ctx, c, 99999, CredentialInput{Type: "key", Name: "c", Secret: secret1})
+	_, err := e.svc.CreateCredential(ctx, c, 99999, CredentialInput{Type: "key", Name: "c", Secret: first1, Secret2: secret1})
 	wantAppErr(t, err, 404, "NOT_FOUND")
 
 	// 正常创建
-	cred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "key", Name: " prod key ", Secret: secret1, ExpiresAt: strPtr(future), Notes: " n "})
+	cred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "key", Name: " prod key ", Secret: first1, Secret2: secret1, ExpiresAt: strPtr(future), Notes: " n "})
 	if err != nil {
 		t.Fatalf("CreateCredential: %v", err)
 	}
-	if cred.Masked != "sk-****cdef" {
-		t.Fatalf("Masked=%q，期望 sk-****cdef", cred.Masked)
+	if cred.Masked != crypto.MaskSecret(first1) || cred.Masked2 != crypto.MaskSecret(secret1) {
+		t.Fatalf("双值脱敏异常: %+v", cred)
 	}
-	if cred.Value != "" {
-		t.Fatalf("创建响应不应包含明文 Value: %q", cred.Value)
+	if cred.Value != "" || cred.Value2 != "" {
+		t.Fatalf("创建响应不应包含明文: %+v", cred)
 	}
 	if cred.Name != "prod key" || cred.Type != "key" || cred.Notes != "n" || cred.ServiceID != svc.ID {
 		t.Fatalf("凭据规范化异常: %+v", cred)
@@ -394,15 +398,15 @@ func TestCredentialLifecycleAndReveal(t *testing.T) {
 		t.Fatalf("到期字段异常: %+v", cred)
 	}
 
-	// 短明文 → ****；临期凭据 → Expiring=true 且服务 Expiring=true
-	shortCred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "bearer", Name: "short", Secret: "abc"})
+	// 短第二值 → ****；临期凭据 → Expiring=true
+	shortCred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "bearer", Name: "short", Secret2: "abc"})
 	if err != nil {
 		t.Fatalf("CreateCredential short: %v", err)
 	}
-	if shortCred.Masked != "****" {
-		t.Fatalf("短明文脱敏=%q，期望 ****", shortCred.Masked)
+	if shortCred.Masked != "" || shortCred.Masked2 != "****" {
+		t.Fatalf("bearer 应只显示第二值脱敏: %+v", shortCred)
 	}
-	soonCred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "basic", Name: "soon", Secret: "dXNlcjpwYXNz", ExpiresAt: strPtr(soon)})
+	soonCred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "basic", Name: "soon", Secret: "user", Secret2: "dXNlcjpwYXNz", ExpiresAt: strPtr(soon)})
 	if err != nil {
 		t.Fatalf("CreateCredential soon: %v", err)
 	}
@@ -425,7 +429,7 @@ func TestCredentialLifecycleAndReveal(t *testing.T) {
 	for _, cc := range detail.Credentials {
 		if cc.ID == cred.ID {
 			found = true
-			if cc.Masked != "sk-****cdef" || cc.Value != "" {
+			if cc.Masked != crypto.MaskSecret(first1) || cc.Masked2 != crypto.MaskSecret(secret1) || cc.Value != "" || cc.Value2 != "" {
 				t.Fatalf("详情凭据脱敏异常: %+v", cc)
 			}
 		}
@@ -434,61 +438,106 @@ func TestCredentialLifecycleAndReveal(t *testing.T) {
 		t.Fatal("详情未包含凭据")
 	}
 
-	// Reveal 返回明文并写审计
-	plain, err := e.svc.RevealCredential(ctx, c, cred.ID)
-	if err != nil || plain != secret1 {
-		t.Fatalf("RevealCredential: %q err=%v", plain, err)
+	// Reveal 返回两个明文并写审计
+	plain1, plain2, err := e.svc.RevealCredential(ctx, c, cred.ID)
+	if err != nil || plain1 != first1 || plain2 != secret1 {
+		t.Fatalf("RevealCredential: %q %q err=%v", plain1, plain2, err)
 	}
 	revealSummary := "credential_id=" + idStr(cred.ID) + " plaintext_exposed=true"
 	if !e.auditContains(revealSummary) {
 		t.Fatalf("缺少 reveal 审计摘要 %q", revealSummary)
 	}
-	_, err = e.svc.RevealCredential(ctx, c, 99999)
+	_, _, err = e.svc.RevealCredential(ctx, c, 99999)
 	wantAppErr(t, err, 404, "NOT_FOUND")
 
-	// 更新：secret 为空保留原密文
+	// 更新：两个值留空保留原密文，只更新元数据
 	newFuture := e.clock.Now().Add(40 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	upd, err := e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "bearer", Name: "prod key v2", Secret: "", ExpiresAt: strPtr(newFuture), Notes: "updated"})
+	upd, err := e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "key", Name: "prod key v2", ExpiresAt: strPtr(newFuture), Notes: "updated"})
 	if err != nil {
 		t.Fatalf("UpdateCredential: %v", err)
 	}
-	if upd.Type != "bearer" || upd.Name != "prod key v2" || upd.Notes != "updated" || upd.Masked != "sk-****cdef" {
+	if upd.Name != "prod key v2" || upd.Notes != "updated" || upd.Masked2 != crypto.MaskSecret(secret1) {
 		t.Fatalf("更新结果异常: %+v", upd)
 	}
-	if plain, err := e.svc.RevealCredential(ctx, c, cred.ID); err != nil || plain != secret1 {
-		t.Fatalf("secret 留空应保留原明文: %q err=%v", plain, err)
+	if p1, p2, err := e.svc.RevealCredential(ctx, c, cred.ID); err != nil || p1 != first1 || p2 != secret1 {
+		t.Fatalf("留空 secret 应保留原明文: %q %q err=%v", p1, p2, err)
 	}
 
-	// 更新：提供新 secret → 重新加密
-	const secret2 = "sk-live-NEWSECRET-987654321"
-	upd2, err := e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "key", Name: "prod key v3", Secret: secret2, ExpiresAt: nil})
+	// 更新：只替换第二值
+	const newSecret2 = "sk-live-NEWSECRET-987654321"
+	upd2, err := e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "key", Name: "prod key v3", Secret2: newSecret2, ExpiresAt: nil})
 	if err != nil {
-		t.Fatalf("UpdateCredential new secret: %v", err)
+		t.Fatalf("UpdateCredential second value: %v", err)
 	}
-	if upd2.Masked != "sk-****4321" || upd2.ExpiresAt != nil {
+	if upd2.Masked != crypto.MaskSecret(first1) || upd2.Masked2 != crypto.MaskSecret(newSecret2) || upd2.ExpiresAt != nil {
 		t.Fatalf("更新后脱敏/到期异常: %+v", upd2)
 	}
-	if plain, err := e.svc.RevealCredential(ctx, c, cred.ID); err != nil || plain != secret2 {
-		t.Fatalf("新明文解密异常: %q err=%v", plain, err)
+	if p1, p2, err := e.svc.RevealCredential(ctx, c, cred.ID); err != nil || p1 != first1 || p2 != newSecret2 {
+		t.Fatalf("新第二值解密异常: %q %q err=%v", p1, p2, err)
+	}
+
+	// 更新：类型切换必须重新提交对应值
+	_, err = e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "bearer", Name: "x"})
+	wantAppErr(t, err, 400, "VALIDATION_ERROR")
+	const token = "qa-bearer-token-123456789"
+	bearer, err := e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "bearer", Name: "bearer", Secret2: token, ExpiresAt: nil})
+	if err != nil {
+		t.Fatalf("UpdateCredential to bearer: %v", err)
+	}
+	if bearer.Masked != crypto.MaskSecret(first1) || bearer.Masked2 != crypto.MaskSecret(token) {
+		t.Fatalf("切换 bearer 后应保留第一值: %+v", bearer)
+	}
+	if p1, p2, err := e.svc.RevealCredential(ctx, c, cred.ID); err != nil || p1 != first1 || p2 != token {
+		t.Fatalf("bearer reveal 异常: %q %q err=%v", p1, p2, err)
+	}
+
+	// bearer 也允许提交第一值并更新（第一值非空不再被类型限制）
+	const bearerFirst = "bearer-id-updated-123"
+	updBearerFirst, err := e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "bearer", Name: "bearer", Secret: bearerFirst})
+	if err != nil {
+		t.Fatalf("UpdateCredential bearer first value: %v", err)
+	}
+	if updBearerFirst.Masked != crypto.MaskSecret(bearerFirst) || updBearerFirst.Masked2 != crypto.MaskSecret(token) {
+		t.Fatalf("bearer 更新第一值后脱敏异常: %+v", updBearerFirst)
+	}
+	if p1, p2, err := e.svc.RevealCredential(ctx, c, cred.ID); err != nil || p1 != bearerFirst || p2 != token {
+		t.Fatalf("bearer 更新第一值后 reveal 异常: %q %q err=%v", p1, p2, err)
 	}
 
 	// 更新校验/404
 	_, err = e.svc.UpdateCredential(ctx, c, cred.ID, CredentialInput{Type: "bad", Name: "x"})
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
-	_, err = e.svc.UpdateCredential(ctx, c, 99999, CredentialInput{Type: "key", Name: "x"})
+	_, err = e.svc.UpdateCredential(ctx, c, 99999, CredentialInput{Type: "key", Name: "x", Secret: first1, Secret2: secret1})
 	wantAppErr(t, err, 404, "NOT_FOUND")
 
-	// 审计摘要脱敏：secret 为 ***，且所有审计中不出现明文
-	if !e.auditContains("secret=***") {
-		t.Fatal("凭据审计摘要应包含 secret=***")
+	// 审计摘要脱敏：两个 secret 均为 ***，且所有审计中不出现明文
+	if !e.auditContains("secret=***") || !e.auditContains("secret2=***") {
+		t.Fatal("凭据审计摘要应包含 secret=*** 与 secret2=***")
 	}
 	for _, l := range e.auditRows() {
 		raw, _ := json.Marshal(l)
-		for _, secret := range []string{secret1, secret2, "dXNlcjpwYXNz"} {
-			if strings.Contains(string(raw), secret) {
+		for _, plain := range []string{first1, secret1, newSecret2, token, bearerFirst, "dXNlcjpwYXNz"} {
+			if strings.Contains(string(raw), plain) {
 				t.Fatalf("审计日志泄露凭据明文: %s", string(raw))
 			}
 		}
+	}
+
+	// 创建：第一值对所有类型可选
+	noFirst, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "key", Name: "no-first", Secret2: secret1})
+	if err != nil {
+		t.Fatalf("CreateCredential without first value: %v", err)
+	}
+	if noFirst.Masked != "" || noFirst.Masked2 != crypto.MaskSecret(secret1) {
+		t.Fatalf("key 省略第一值时脱敏异常: %+v", noFirst)
+	}
+	const bearerFirstCreated = "bearer-id-create-123"
+	bearerWithFirst, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "bearer", Name: "bearer-with-first", Secret: bearerFirstCreated, Secret2: token})
+	if err != nil {
+		t.Fatalf("CreateCredential bearer with first value: %v", err)
+	}
+	if bearerWithFirst.Masked != crypto.MaskSecret(bearerFirstCreated) || bearerWithFirst.Masked2 != crypto.MaskSecret(token) {
+		t.Fatalf("bearer 携带第一值时脱敏异常: %+v", bearerWithFirst)
 	}
 
 	// 删除
@@ -497,7 +546,7 @@ func TestCredentialLifecycleAndReveal(t *testing.T) {
 	}
 	err = e.svc.DeleteCredential(ctx, c, cred.ID)
 	wantAppErr(t, err, 404, "NOT_FOUND")
-	_, err = e.svc.RevealCredential(ctx, c, cred.ID)
+	_, _, err = e.svc.RevealCredential(ctx, c, cred.ID)
 	wantAppErr(t, err, 404, "NOT_FOUND")
 
 	for _, action := range []string{"credential.create", "credential.update", "credential.delete", "credential.reveal"} {
@@ -520,7 +569,7 @@ func TestUpdateExpiredCredentialKeepsUnchangedExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	soon := e.clock.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
-	cred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "key", Name: "k", Secret: "secret-abcdefgh", ExpiresAt: strPtr(soon)})
+	cred, err := e.svc.CreateCredential(ctx, c, svc.ID, CredentialInput{Type: "key", Name: "k", Secret: "id-abcdefgh", Secret2: "secret-abcdefgh", ExpiresAt: strPtr(soon)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +604,7 @@ func TestCredentialDecryptFailureWithWrongMasterKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cred, err := e1.svc.CreateCredential(ctx, adminCaller(), svc.ID, CredentialInput{Type: "key", Name: "k", Secret: "super-secret-value-123"})
+	cred, err := e1.svc.CreateCredential(ctx, adminCaller(), svc.ID, CredentialInput{Type: "key", Name: "k", Secret: "id-super-123", Secret2: "super-secret-value-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,11 +618,11 @@ func TestCredentialDecryptFailureWithWrongMasterKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("主密钥不匹配时 GetService 不应报错: %v", err)
 	}
-	if len(detail.Credentials) != 1 || detail.Credentials[0].Masked != "****" || detail.Credentials[0].Value != "" {
+	if len(detail.Credentials) != 1 || detail.Credentials[0].Masked != "****" || detail.Credentials[0].Masked2 != "****" || detail.Credentials[0].Value != "" || detail.Credentials[0].Value2 != "" {
 		t.Fatalf("解密失败时 Masked 应为 ****: %+v", detail.Credentials)
 	}
 
-	_, err = e2.svc.RevealCredential(ctx, adminCaller(), cred.ID)
+	_, _, err = e2.svc.RevealCredential(ctx, adminCaller(), cred.ID)
 	ae := wantAppErr(t, err, 500, "DECRYPTION_FAILED")
 	if ae.Message != "凭据无法解密，主密钥可能不匹配" {
 		t.Fatalf("错误信息不符: %q", ae.Message)

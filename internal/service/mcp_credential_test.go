@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"apivault/internal/crypto"
 	"apivault/internal/model"
 )
 
@@ -22,7 +23,7 @@ func credWriteCaller(name string, allowWrite bool) model.Caller {
 	}
 }
 
-// TestMcpAddCredentialGateAndSemantics 验证 add_credential 的授权闸门、校验规则、
+// TestMcpAddCredentialGateAndSemantics 验证 add_credential 的授权闸门、双值校验规则、
 // 明文不回显、审计脱敏与"同名凭据允许重复"语义（与 CreateCredential 一致）。
 func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 	e := newTestEnv(t)
@@ -35,13 +36,16 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 		t.Fatalf("McpAddService: %v", err)
 	}
 
-	// ---------- 授权闸门：allow_cred_write 未开启 → Forbidden ----------
+	const first = "id-mcp-add-ABCDEFGH"
 	const secret = "sk-mcp-add-credential-plaintext-987654321"
+
+	// ---------- 授权闸门：allow_cred_write 未开启 → Forbidden ----------
 	_, err = e.svc.McpAddCredential(ctx, credWriteCaller("agent-noauth", false), McpAddCredentialInput{
 		Service: "Pay Gateway",
 		Name:    "API Key",
 		Type:    "key",
-		Secret:  secret,
+		Secret:  first,
+		Secret2: secret,
 	})
 	ae := wantAppErr(t, err, 403, "FORBIDDEN")
 	if ae.Message != CredWriteForbiddenMsg {
@@ -60,7 +64,7 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 		t.Fatal("未授权调用应写 mcp.add_credential 失败审计")
 	}
 	for _, l := range e.auditRows() {
-		if strings.Contains(l.Summary, secret) {
+		if strings.Contains(l.Summary, secret) || strings.Contains(l.Summary, first) {
 			t.Fatalf("审计泄露凭据明文: %+v", l)
 		}
 	}
@@ -71,7 +75,8 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 		Service: "Pay Gateway",
 		Name:    "API Key",
 		Type:    "key",
-		Secret:  secret,
+		Secret:  first,
+		Secret2: secret,
 		Notes:   "由 Agent 登记",
 	})
 	if err != nil {
@@ -80,17 +85,17 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 	if cred.ID <= 0 || cred.ServiceID != svc.ID || cred.Type != "key" || cred.Name != "API Key" || cred.Notes != "由 Agent 登记" {
 		t.Fatalf("返回凭据字段异常: %+v", cred)
 	}
-	if cred.Masked != "sk-****4321" {
-		t.Fatalf("masked 应为 sk-****4321，实际 %q", cred.Masked)
+	if cred.Masked != crypto.MaskSecret(first) || cred.Masked2 != crypto.MaskSecret(secret) {
+		t.Fatalf("双值脱敏异常: %+v", cred)
 	}
-	if cred.Value != "" {
+	if cred.Value != "" || cred.Value2 != "" {
 		t.Fatalf("返回值不应含明文: %+v", cred)
 	}
 	if cred.ExpiresAt != nil || cred.Expiring {
 		t.Fatalf("未传 expires_at 时不应有到期时间: %+v", cred)
 	}
 
-	// 成功审计：source_type=mcp、source_name=Token 名、request_id、object_id=凭据 id，摘要中 secret 为 ***
+	// 成功审计：source_type=mcp、source_name=Token 名、request_id、object_id=凭据 id，摘要中两个值均为 ***
 	okLogs, _, err := e.svc.ListAudit(ctx, admin, model.AuditFilter{Action: "mcp.add_credential", PageSize: 10})
 	if err != nil {
 		t.Fatalf("ListAudit: %v", err)
@@ -108,10 +113,10 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 	if l.SourceType != "mcp" || l.SourceName != "agent-write" || l.RequestID != "req-cred-1" || l.ObjectType != "credential" || l.ObjectID != idStr(cred.ID) {
 		t.Fatalf("成功审计字段异常: %+v", l)
 	}
-	if !strings.Contains(l.Summary, `"secret":"***"`) {
-		t.Fatalf("审计摘要中 secret 应脱敏为 ***，实际 %q", l.Summary)
+	if !strings.Contains(l.Summary, `"secret":"***"`) || !strings.Contains(l.Summary, `"secret2":"***"`) {
+		t.Fatalf("审计摘要中两个 secret 应脱敏为 ***，实际 %q", l.Summary)
 	}
-	if strings.Contains(l.Summary, secret) {
+	if strings.Contains(l.Summary, secret) || strings.Contains(l.Summary, first) {
 		t.Fatalf("审计摘要泄露明文: %q", l.Summary)
 	}
 
@@ -120,7 +125,8 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 		Service: "Pay Gateway",
 		Name:    "API Key",
 		Type:    "key",
-		Secret:  "sk-second-secret-000",
+		Secret:  "id-second-000",
+		Secret2: "sk-second-secret-000",
 	})
 	if err != nil {
 		t.Fatalf("同名凭据应允许重复（与 CreateCredential 一致）: %v", err)
@@ -144,21 +150,21 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"空 service", McpAddCredentialInput{Service: "", Name: "x", Type: "key", Secret: "s"}, 400, "VALIDATION_ERROR"},
-		{"服务不存在", McpAddCredentialInput{Service: "no-such-service", Name: "x", Type: "key", Secret: "s"}, 404, "NOT_FOUND"},
-		{"非法 type", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "token", Secret: "s"}, 400, "VALIDATION_ERROR"},
-		{"空 secret", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "key", Secret: ""}, 400, "VALIDATION_ERROR"},
-		{"空 name", McpAddCredentialInput{Service: "Pay Gateway", Name: "  ", Type: "key", Secret: "s"}, 400, "VALIDATION_ERROR"},
-		{"非法 expires_at", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "key", Secret: "s", ExpiresAt: strPtr("not-a-time")}, 400, "VALIDATION_ERROR"},
-		{"过期 expires_at", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "key", Secret: "s", ExpiresAt: strPtr(e.clock.Now().Add(-time.Hour).UTC().Format(time.RFC3339))}, 400, "VALIDATION_ERROR"},
+		{"空 service", McpAddCredentialInput{Service: "", Name: "x", Type: "key", Secret: "id", Secret2: "s"}, 400, "VALIDATION_ERROR"},
+		{"服务不存在", McpAddCredentialInput{Service: "no-such-service", Name: "x", Type: "key", Secret: "id", Secret2: "s"}, 404, "NOT_FOUND"},
+		{"非法 type", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "token", Secret: "id", Secret2: "s"}, 400, "VALIDATION_ERROR"},
+		{"空 secret2", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "key", Secret: "id"}, 400, "VALIDATION_ERROR"},
+		{"空 name", McpAddCredentialInput{Service: "Pay Gateway", Name: "  ", Type: "key", Secret: "id", Secret2: "s"}, 400, "VALIDATION_ERROR"},
+		{"非法 expires_at", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "key", Secret: "id", Secret2: "s", ExpiresAt: strPtr("not-a-time")}, 400, "VALIDATION_ERROR"},
+		{"过期 expires_at", McpAddCredentialInput{Service: "Pay Gateway", Name: "x", Type: "key", Secret: "id", Secret2: "s", ExpiresAt: strPtr(e.clock.Now().Add(-time.Hour).UTC().Format(time.RFC3339))}, 400, "VALIDATION_ERROR"},
 	}
 	for _, bc := range badCases {
 		_, err := e.svc.McpAddCredential(ctx, caller, bc.in)
 		wantAppErr(t, err, bc.status, bc.code)
 	}
-	// 超长 secret（> 8 KiB）
+	// 超长第二值（> 8 KiB）
 	_, err = e.svc.McpAddCredential(ctx, caller, McpAddCredentialInput{
-		Service: "Pay Gateway", Name: "x", Type: "key", Secret: strings.Repeat("a", 8*1024+1),
+		Service: "Pay Gateway", Name: "x", Type: "key", Secret: "id", Secret2: strings.Repeat("a", 8*1024+1),
 	})
 	wantAppErr(t, err, 400, "VALIDATION_ERROR")
 
@@ -171,13 +177,29 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 		t.Fatalf("非法入参不应产生凭据，实际 %d 条", len(detail.Credentials))
 	}
 
+	// 第一值可选：key 可省略，bearer 也可携带第一值
+	keyNoFirst, err := e.svc.McpAddCredential(ctx, caller, McpAddCredentialInput{Service: "Pay Gateway", Name: "KeyNoFirst", Type: "key", Secret2: "s"})
+	if err != nil {
+		t.Fatalf("McpAddCredential key without secret: %v", err)
+	}
+	if keyNoFirst.Masked != "" || keyNoFirst.Masked2 != crypto.MaskSecret("s") {
+		t.Fatalf("key 省略第一值时脱敏异常: %+v", keyNoFirst)
+	}
+	bearerWithFirst, err := e.svc.McpAddCredential(ctx, caller, McpAddCredentialInput{Service: "Pay Gateway", Name: "BearerWithFirst", Type: "bearer", Secret: "id", Secret2: "s"})
+	if err != nil {
+		t.Fatalf("McpAddCredential bearer with secret: %v", err)
+	}
+	if bearerWithFirst.Masked != crypto.MaskSecret("id") || bearerWithFirst.Masked2 != crypto.MaskSecret("s") {
+		t.Fatalf("bearer 携带第一值时脱敏异常: %+v", bearerWithFirst)
+	}
+
 	// ---------- 按数字 id 解析服务 + 未来到期时间 ----------
 	future := e.clock.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
 	cred2, err := e.svc.McpAddCredential(ctx, caller, McpAddCredentialInput{
 		Service:   idStr(svc.ID),
 		Name:      "Bearer",
 		Type:      "bearer",
-		Secret:    "br-token-value-abcdef",
+		Secret2:   "br-token-value-abcdef",
 		ExpiresAt: &future,
 	})
 	if err != nil {
@@ -185,5 +207,8 @@ func TestMcpAddCredentialGateAndSemantics(t *testing.T) {
 	}
 	if cred2.ServiceID != svc.ID || cred2.ExpiresAt == nil || *cred2.ExpiresAt != future {
 		t.Fatalf("按 id 登记结果异常: %+v", cred2)
+	}
+	if cred2.Masked != "" || cred2.Masked2 != crypto.MaskSecret("br-token-value-abcdef") {
+		t.Fatalf("bearer 双值脱敏异常: %+v", cred2)
 	}
 }

@@ -140,12 +140,13 @@ const addCredentialSchema = `{
   "properties": {
     "service": {"type": "string", "minLength": 1, "maxLength": 100, "description": "所属服务名（也可传数字字符串形式的服务 ID），服务必须已存在"},
     "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "凭据名称"},
-    "type": {"type": "string", "enum": ["key", "bearer", "basic"], "description": "凭据类型：key（API Key）/bearer（Bearer Token）/basic（用户名密码）"},
-    "secret": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "凭据明文，服务端加密落库；响应只回显脱敏值 masked"},
+    "type": {"type": "string", "enum": ["key", "bearer", "basic"], "description": "凭据类型：key（SecretId + API Key）/bearer（Token）/basic（用户名 + 密码）"},
+    "secret": {"type": "string", "maxLength": 8192, "description": "第一值（可选）：key 可为 SecretId，basic 可为用户名，bearer 也可携带标识；留空则不保存第一值"},
+    "secret2": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "第二值：key 为 API Key，basic 为密码，bearer 为 Token；必填，服务端加密落库"},
     "notes": {"type": "string", "maxLength": 4000, "description": "备注说明"},
     "expires_at": {"type": ["string", "null"], "description": "到期时间（RFC3339），可空"}
   },
-  "required": ["service", "name", "type", "secret"],
+  "required": ["service", "name", "type", "secret2"],
   "additionalProperties": false
 }`
 
@@ -153,7 +154,8 @@ type addCredentialInput struct {
 	Service   string  `json:"service"`
 	Name      string  `json:"name"`
 	Type      string  `json:"type"`
-	Secret    string  `json:"secret"`
+	Secret    string  `json:"secret,omitempty"`
+	Secret2   string  `json:"secret2"`
 	Notes     string  `json:"notes,omitempty"`
 	ExpiresAt *string `json:"expires_at,omitempty"`
 }
@@ -209,8 +211,9 @@ func (s *Server) registerTools() {
 		Name: "add_credential",
 		Description: "为已存在的 API 服务登记一条凭据（只增）。需要调用方 Token 已开启 allow_cred_write（默认关闭，未开启时返回错误）。" +
 			"service 可填服务名或数字字符串形式的服务 ID，不会自动创建服务；type 只能是 key/bearer/basic；" +
-			"secret 为凭据明文，服务端加密落库，响应只回显脱敏值 masked，不回显明文；expires_at 可空（RFC3339，须晚于当前时间）。" +
-			`示例：{"service":"支付网关","name":"生产 API Key","type":"key","secret":"sk-..."}。`,
+			"secret 为第一值（可选，key 可为 SecretId，basic 可为用户名，bearer 也可携带标识；留空则不保存），secret2 为第二值（key 为 API Key，basic 为密码，bearer 为 Token，必填）。" +
+			"两个值都在服务端加密落库，响应只回显脱敏值 masked/masked2，不回显明文；expires_at 可空（RFC3339，须晚于当前时间）。" +
+			`示例：{"service":"腾讯云","name":"生产密钥","type":"key","secret":"SecretId","secret2":"SecretKey"}；{"service":"支付网关","name":"Basic 账号","type":"basic","secret":"user","secret2":"pass"}；{"service":"支付网关","name":"访问令牌","type":"bearer","secret":"可选标识","secret2":"Token"}`,
 		InputSchema: json.RawMessage(addCredentialSchema),
 	}, s.handleAddCredential)
 
@@ -512,8 +515,11 @@ func (s *Server) handleAddCredential(ctx context.Context, _ *mcp.CallToolRequest
 	default:
 		return nil, zero, errors.New("type 必须为 key/bearer/basic 之一")
 	}
-	if in.Secret == "" {
-		return nil, zero, errors.New("secret 不能为空")
+	if in.Secret2 == "" {
+		return nil, zero, errors.New("secret2 不能为空")
+	}
+	if len(in.Secret2) > 8*1024 {
+		return nil, zero, errors.New("secret2 长度不能超过 8 KiB")
 	}
 	if len(in.Secret) > 8*1024 {
 		return nil, zero, errors.New("secret 长度不能超过 8 KiB")
@@ -537,6 +543,7 @@ func (s *Server) handleAddCredential(ctx context.Context, _ *mcp.CallToolRequest
 		Name:      name,
 		Type:      credType,
 		Secret:    in.Secret,
+		Secret2:   in.Secret2,
 		Notes:     in.Notes,
 		ExpiresAt: expiresAt,
 	})
@@ -550,7 +557,11 @@ func (s *Server) handleAddCredential(ctx context.Context, _ *mcp.CallToolRequest
 		return nil, zero, errors.New("服务器内部错误")
 	}
 
-	summary := fmt.Sprintf("凭据已登记：%s（类型 %s，脱敏值 %s）", cred.Name, cred.Type, cred.Masked)
+	masked := cred.Masked2
+	if cred.Masked != "" {
+		masked = cred.Masked + " / " + masked
+	}
+	summary := fmt.Sprintf("凭据已登记：%s（类型 %s，脱敏值 %s）", cred.Name, cred.Type, masked)
 	out := addCredentialOutput{Summary: summary, Credential: cred}
 	return textResult(out.Summary), out, nil
 }
