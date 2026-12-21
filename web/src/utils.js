@@ -156,9 +156,9 @@ export function normalizeService(data) {
 export const ENDPOINT_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 
 export const CREDENTIAL_TYPES = [
-  { value: 'key', label: 'API Key（key）' },
+  { value: 'key', label: 'SecretId + API Key（key）' },
   { value: 'bearer', label: 'Bearer Token（bearer）' },
-  { value: 'basic', label: 'Basic 认证（basic，用户名:密码）' },
+  { value: 'basic', label: '用户名 + 密码（basic）' },
 ]
 
 export function credentialTypeLabel(type) {

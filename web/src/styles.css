@@ -1211,6 +1211,34 @@ code {
   margin-top: 5px;
 }
 
+.cred-value-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
+.cred-value-line:last-child {
+  margin-bottom: 0;
+}
+
+.cred-value-label {
+  flex: 0 0 auto;
+  min-width: 36px;
+  padding-top: 5px;
+}
+
+.cred-value-line .secret-value,
+.cred-value-line .masked {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cred-value-line .masked {
+  white-space: normal;
+  word-break: break-all;
+}
+
 /* ---------- 开关 ---------- */
 
 .switch {

@@ -114,7 +114,7 @@ async function load(silent = false) {
 }
 
 // ---------------- 凭据明文显示（30 秒自动隐藏） ----------------
-const reveal = reactive({}) // credentialId -> { value, expireAt, timer }
+const reveal = reactive({}) // credentialId -> { value, value2, expireAt, timer }
 const revealing = reactive({}) // credentialId -> bool
 const nowTick = ref(Date.now())
 let tickTimer = null
@@ -153,9 +153,10 @@ async function toggleReveal(cred) {
   try {
     const res = await api.revealCredential(cred.id)
     const value = res && typeof res.value === 'string' ? res.value : ''
+    const value2 = res && typeof res.value2 === 'string' ? res.value2 : ''
     const expireAt = Date.now() + REVEAL_TTL_MS
     const timer = setTimeout(() => hideReveal(cred.id), REVEAL_TTL_MS + 50)
-    reveal[cred.id] = { value, expireAt, timer }
+    reveal[cred.id] = { value, value2, expireAt, timer }
   } catch (err) {
     notifyError(err, '获取凭据明文失败')
   } finally {
@@ -163,10 +164,14 @@ async function toggleReveal(cred) {
   }
 }
 
-function copyRevealed(cred) {
+function copyRevealed(cred, which) {
   const r = reveal[cred.id]
   if (!r) return
-  copyWithToast(r.value, '凭据明文已复制到剪贴板')
+  if (which === 'value') {
+    copyWithToast(r.value, '第一值已复制到剪贴板')
+  } else {
+    copyWithToast(r.value2, '第二值已复制到剪贴板')
+  }
 }
 
 function expiryState(c) {
@@ -308,7 +313,13 @@ const crModal = reactive({
   hadExpiry: false,
   busy: false,
   error: '',
-  form: { type: 'key', name: '', secret: '', expiresLocal: '', notes: '' },
+  form: { type: 'key', name: '', secret: '', secret2: '', expiresLocal: '', notes: '' },
+})
+
+const credentialValueLabels = computed(() => {
+  if (crModal.form.type === 'key') return { first: 'SecretId / Key ID', second: 'SecretKey / API Key' }
+  if (crModal.form.type === 'basic') return { first: '用户名', second: '密码' }
+  return { first: '标识', second: 'Bearer Token' }
 })
 
 function openCreateCredential() {
@@ -317,7 +328,7 @@ function openCreateCredential() {
   crModal.hadExpiry = false
   crModal.busy = false
   crModal.error = ''
-  crModal.form = { type: 'key', name: '', secret: '', expiresLocal: '', notes: '' }
+  crModal.form = { type: 'key', name: '', secret: '', secret2: '', expiresLocal: '', notes: '' }
   crModal.open = true
 }
 
@@ -331,6 +342,7 @@ function openEditCredential(c) {
     type: CREDENTIAL_TYPES.some((t) => t.value === c.type) ? c.type : 'key',
     name: c.name || '',
     secret: '',
+    secret2: '',
     expiresLocal: toLocalInputValue(c.expires_at),
     notes: c.notes || '',
   }
@@ -342,6 +354,7 @@ function closeCredentialModal() {
   crModal.open = false
   crModal.error = ''
   crModal.form.secret = ''
+  crModal.form.secret2 = ''
 }
 
 async function submitCredential() {
@@ -350,6 +363,7 @@ async function submitCredential() {
   const f = crModal.form
   const name = String(f.name ?? '').trim()
   const secret = String(f.secret ?? '')
+  const secret2 = String(f.secret2 ?? '')
   if (!CREDENTIAL_TYPES.some((t) => t.value === f.type)) {
     crModal.error = '请选择凭据类型'
     return
@@ -362,14 +376,20 @@ async function submitCredential() {
     crModal.error = '凭据名称不能超过 100 个字符'
     return
   }
-  if (crModal.mode === 'create') {
-    if (!secret) {
-      crModal.error = '请填写凭据明文'
-      return
-    }
+  if (crModal.mode === 'create' && !secret2) {
+    crModal.error = `请填写第二值（${credentialValueLabels.value.second}）`
+    return
   }
-  if (secret && byteLength(secret) > 8192) {
-    crModal.error = '凭据明文不能超过 8 KiB（8192 字节）'
+  if (byteLength(secret) > 8192) {
+    crModal.error = '第一值不能超过 8 KiB（8192 字节）'
+    return
+  }
+  if (byteLength(secret2) > 8192) {
+    crModal.error = '第二值不能超过 8 KiB（8192 字节）'
+    return
+  }
+  if (byteLength(secret) + byteLength(secret2) > 16384) {
+    crModal.error = '两个凭据值合计不能超过 16 KiB'
     return
   }
   if (runeLength(f.notes) > 4000) {
@@ -393,8 +413,9 @@ async function submitCredential() {
   const input = {
     type: f.type,
     name,
-    // 更新时留空表示不修改明文
-    secret: secret,
+    // 更新时留空表示不修改对应值
+    secret,
+    secret2,
     expires_at: expiresAt,
     notes: f.notes,
   }
@@ -402,11 +423,13 @@ async function submitCredential() {
     if (crModal.mode === 'create') {
       await api.createCredential(service.value.id, input)
       crModal.form.secret = ''
+      crModal.form.secret2 = ''
       toastSuccess('凭据已新增')
     } else {
       if (crModal.editingId != null) hideReveal(crModal.editingId)
       await api.updateCredential(crModal.editingId, input)
       crModal.form.secret = ''
+      crModal.form.secret2 = ''
       toastSuccess('凭据已更新')
     }
     crModal.open = false
@@ -653,12 +676,31 @@ onBeforeUnmount(() => {
                 <td><span class="badge badge-muted">{{ credentialTypeLabel(c.type) }}</span></td>
                 <td class="cred-value-cell">
                   <template v-if="reveal[c.id]">
-                    <code class="secret-value">{{ reveal[c.id].value }}</code>
+                    <div v-if="reveal[c.id].value" class="cred-value-line">
+                      <span class="cred-value-label muted small">第一值</span>
+                      <code class="secret-value">{{ reveal[c.id].value }}</code>
+                      <button type="button" class="btn btn-sm" @click="copyRevealed(c, 'value')">复制</button>
+                    </div>
+                    <div class="cred-value-line">
+                      <span class="cred-value-label muted small">第二值</span>
+                      <code class="secret-value">{{ reveal[c.id].value2 }}</code>
+                      <button type="button" class="btn btn-sm" @click="copyRevealed(c, 'value2')">复制</button>
+                    </div>
                     <div class="reveal-meta">
                       <span class="badge badge-warn">{{ remainingSeconds(c.id) }} 秒后自动隐藏</span>
                     </div>
                   </template>
-                  <code v-else class="masked">{{ c.masked || '****' }}</code>
+                  <template v-else>
+                    <div v-if="c.masked" class="cred-value-line">
+                      <span class="cred-value-label muted small">第一值</span>
+                      <code class="masked">{{ c.masked }}</code>
+                    </div>
+                    <div v-if="c.masked2" class="cred-value-line">
+                      <span class="cred-value-label muted small">第二值</span>
+                      <code class="masked">{{ c.masked2 }}</code>
+                    </div>
+                    <code v-if="!c.masked && !c.masked2" class="masked">****</code>
+                  </template>
                 </td>
                 <td>
                   <template v-if="c.expires_at">
@@ -673,7 +715,6 @@ onBeforeUnmount(() => {
                     <button type="button" class="btn btn-sm" :disabled="!!revealing[c.id]" @click="toggleReveal(c)">
                       {{ reveal[c.id] ? '隐藏' : revealing[c.id] ? '读取中…' : '显示' }}
                     </button>
-                    <button v-if="reveal[c.id]" type="button" class="btn btn-sm" @click="copyRevealed(c)">复制</button>
                     <button type="button" class="btn btn-sm" :disabled="!!revealing[c.id]" @click="openEditCredential(c)">编辑</button>
                     <button type="button" class="btn btn-sm btn-danger-ghost" @click="crDelete.target = c">删除</button>
                   </div>
@@ -762,9 +803,8 @@ onBeforeUnmount(() => {
         </div>
         <div class="field">
           <label class="field-label" for="cr-secret">
-            凭据明文
-            <span v-if="crModal.mode === 'create'" class="req">*</span>
-            <span v-else class="muted small">（留空表示不修改）</span>
+            第一值 · {{ credentialValueLabels.first }}
+            <span class="muted small">（可选{{ crModal.mode === 'edit' ? '，留空表示不修改' : '' }}）</span>
           </label>
           <textarea
             id="cr-secret"
@@ -774,11 +814,27 @@ onBeforeUnmount(() => {
             autocomplete="off"
             autocapitalize="off"
             spellcheck="false"
-            :placeholder="crModal.mode === 'create' ? '粘贴凭据明文，保存后仅显示脱敏值' : '留空表示保持原明文不变；填写则覆盖原值'"
+            :placeholder="crModal.mode === 'edit' ? '留空表示保持原第一值不变；填写则覆盖原值' : `填写${credentialValueLabels.first}（可留空）`"
           ></textarea>
-          <p class="hint">
-            明文提交后立即加密存储（AES-256-GCM），之后仅显示脱敏值。{{ crModal.form.type === 'basic' ? ' basic 类型格式通常为 用户名:密码。' : '' }} 最大 8 KiB。
-          </p>
+          <p class="hint">标识类值，如 SecretId、用户名；留空则不保存第一值。最大 8 KiB。</p>
+        </div>
+        <div class="field">
+          <label class="field-label" for="cr-secret2">
+            第二值 · {{ credentialValueLabels.second }}
+            <span v-if="crModal.mode === 'create'" class="req">*</span>
+            <span v-else class="muted small">（留空表示不修改）</span>
+          </label>
+          <textarea
+            id="cr-secret2"
+            v-model="crModal.form.secret2"
+            class="input textarea mono"
+            rows="2"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            :placeholder="crModal.mode === 'edit' ? '留空表示保持原第二值不变；填写则覆盖原值' : `填写${credentialValueLabels.second}`"
+          ></textarea>
+          <p class="hint">敏感值，创建时必填；提交后立即加密存储，之后仅显示脱敏值。最大 8 KiB。</p>
         </div>
         <div class="field">
           <label class="field-label" for="cr-expires">到期时间</label>
